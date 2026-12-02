@@ -33,6 +33,12 @@ Changes on `main` since 0.5.0. Not a release: the version is unchanged.
   relay address now gets loopback peers. The service also passes on the
   relay's startup output and says when the relay stops or does not answer
   during startup.
+- Keep loopback peers to a loopback relay in a paired node as well. With
+  `SPRY_LOCAL_TEST=true` on a private relay address, the node's in-process
+  relay allowed loopback peers, so a client could relay UDP to the host's
+  loopback ports through it. It now allows them only on a loopback address, as the
+  standalone relay and supervised mode already did. A relay on a private
+  address still relays between its own allocations.
 
 ## 0.5.0 (25 November 2026)
 
