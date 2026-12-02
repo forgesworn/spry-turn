@@ -325,12 +325,17 @@ mod tests {
         use std::io::{Read, Write};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-        let settings = Settings::parse(None, None, None, None).unwrap();
+        // Every one of the 32 relay ports must be free. The default range sits
+        // inside the ephemeral ports of Linux (from 32768), macOS and Windows
+        // (from 49152), where a socket opened by a concurrent test can take
+        // one, so use as many ports below all three.
+        let settings = Settings::parse(None, None, Some("20160:20191"), None).unwrap();
         let mut config = settings
             .relay_config(Ipv4Addr::LOCALHOST, vec![1; 32])
             .unwrap();
         config.listen.set_port(0);
         assert_eq!(config.max_allocations, 32);
+        assert_eq!(config.relay_port_range, Some((20160, 20191)));
         assert_eq!(config.max_per_user, 8);
         let secret = config.secret.clone();
         let realm = config.realm.clone();
