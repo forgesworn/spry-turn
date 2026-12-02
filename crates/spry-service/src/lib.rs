@@ -443,27 +443,25 @@ async fn start_relay(state: &State, settings: &standard::Settings) -> Option<Chi
             .to_string_lossy()
             .into_owned()
     });
-    let mut command = Command::new(binary);
-    settings.configure_command(&mut command, address);
-    if let Some(public) = public {
-        if !public.parse().ok().is_some_and(public_v4) {
-            return None;
-        }
-        command.args(["--public-ip", &public]);
-    }
-    if local_test {
-        command.arg("--allow-loopback-peers");
-    }
-    let mut child = command
+    let mut command = relay_command(binary, settings, address, local_test, public.as_deref())?;
+    // The relay writes only its ready line or a fatal error to stderr.
+    let mut child = match command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("Spry could not start its TURN relay: {error}.");
+            return None;
+        }
+    };
     for _ in 0..5 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if child.try_wait().ok().flatten().is_some() {
+        if let Some(status) = child.try_wait().ok().flatten() {
+            eprintln!("Spry's TURN relay stopped during startup ({status}).");
             return None;
         }
         if binding(address, settings.turn_port).await {
@@ -473,8 +471,34 @@ async fn start_relay(state: &State, settings: &standard::Settings) -> Option<Chi
             return Some(child);
         }
     }
+    eprintln!(
+        "Spry's TURN relay did not answer on {address}:{} during startup. Stopping it.",
+        settings.turn_port
+    );
     let _ = child.kill().await;
     None
+}
+fn relay_command(
+    binary: String,
+    settings: &standard::Settings,
+    address: Ipv4Addr,
+    local_test: bool,
+    public: Option<&str>,
+) -> Option<Command> {
+    let mut command = Command::new(binary);
+    settings.configure_command(&mut command, address);
+    if let Some(public) = public {
+        if !public.parse().ok().is_some_and(public_v4) {
+            return None;
+        }
+        command.args(["--public-ip", public]);
+    }
+    // The relay refuses loopback peers on any other listener. A fixture on a
+    // private interface relays between its own allocations without them.
+    if local_test && address.is_loopback() {
+        command.arg("--allow-loopback-peers");
+    }
+    Some(command)
 }
 async fn binding(address: Ipv4Addr, port: u16) -> bool {
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0").await else {
@@ -820,6 +844,44 @@ mod tests {
         ] {
             assert!(!super::fixture_address(ip.parse().unwrap(), true));
         }
+    }
+
+    #[test]
+    fn only_a_loopback_fixture_relay_is_given_loopback_peers() {
+        let settings = standard::Settings::parse(None, None, None, None).unwrap();
+        let arguments = |address: &str, local_test: bool| {
+            let address: Ipv4Addr = address.parse().unwrap();
+            let command = relay_command(
+                "synthetic-relay".into(),
+                &settings,
+                address,
+                fixture_address(address, local_test),
+                None,
+            )
+            .unwrap();
+            command
+                .as_std()
+                .get_args()
+                .map(|argument| argument.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let loopback_peers = |arguments: Vec<String>| {
+            arguments
+                .iter()
+                .any(|argument| argument == "--allow-loopback-peers")
+        };
+        assert!(loopback_peers(arguments("127.0.0.1", true)));
+        for address in ["10.0.2.2", "172.17.0.4", "192.168.64.1"] {
+            let private = arguments(address, true);
+            assert!(
+                private
+                    .windows(2)
+                    .any(|pair| pair == ["--listen", &format!("{address}:3478")])
+            );
+            assert!(!loopback_peers(private), "{address}");
+        }
+        assert!(!loopback_peers(arguments("127.0.0.1", false)));
+        assert!(!loopback_peers(arguments("8.8.8.8", true)));
     }
 
     use super::*;

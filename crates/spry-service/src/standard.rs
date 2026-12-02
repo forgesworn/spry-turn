@@ -124,7 +124,7 @@ fn setting(name: &str, invalid: SetupError) -> Result<Option<String>, SetupError
 }
 
 impl Settings {
-    fn parse(
+    pub(crate) fn parse(
         turn: Option<&str>,
         tls: Option<&str>,
         relay: Option<&str>,
