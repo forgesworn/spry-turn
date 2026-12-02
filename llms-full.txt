@@ -4335,6 +4335,12 @@ Changes on `main` since 0.5.0. Not a release: the version is unchanged.
   port as reserved. It now retries that refusal and alternates which
   protocol takes the offer, as the relay itself does. The relay is
   unchanged.
+- Fix an intermittent failure in the
+  `replacement_turn_handshakes_have_headroom_without_more_relay_slots`
+  unit test. It needs all 32 relay ports free, and the default range
+  49160-49191 lies among the ephemeral ports every platform hands to other
+  sockets, so on a busy machine the last allocation could be refused. The
+  test now uses 32 ports below those ranges. The relay is unchanged.
 - Fix the standalone service on a private relay address with
   `SPRY_LOCAL_TEST=true`. It passed `--allow-loopback-peers` to the relay,
   which accepts that only on a loopback listener and exited, so the node
