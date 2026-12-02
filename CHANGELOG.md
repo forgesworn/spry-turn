@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 (2 December 2026)
 
-Changes on `main` since 0.5.0. Not a release: the version is unchanged.
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. It fixes local-test mode
+(`SPRY_LOCAL_TEST=true`) on a private relay address: the standalone
+service's relay exited at startup, so the node refused pairings, and a
+paired node's in-process relay allowed loopback peers. Outside local-test
+mode, the only change is that the standalone service logs its relay's ready
+line and says when the relay fails to start or answer. The relay is
+unchanged apart from its tests. No qualification was run for this release,
+and it does not deploy a hosted relay.
 
 - Add a [bare-metal qualification runbook](docs/bare-metal-qualification.md)
   and `scripts/bare-metal.py`, which builds the baselines and runs every
