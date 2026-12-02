@@ -500,6 +500,29 @@ fn relay_command(
     }
     Some(command)
 }
+/// The in-process relay of a paired node.
+fn node_relay_config(
+    settings: &standard::Settings,
+    address: Ipv4Addr,
+    secret: Vec<u8>,
+    local_test: bool,
+    public: Option<Ipv4Addr>,
+) -> std::result::Result<spry_turn::turn::Config, Box<dyn std::error::Error>> {
+    let mut config = settings.relay_config(address, secret)?;
+    if !local_test && !public_v4(address) && !public.is_some_and(public_v4) {
+        return Err(
+            public::SetupError("SPRY_RELAY_IP needs a public address or SPRY_PUBLIC_IP").into(),
+        );
+    }
+    if public.is_some_and(|address| !public_v4(address)) {
+        return Err(public::SetupError("SPRY_PUBLIC_IP must be a public IPv4 address").into());
+    }
+    config.advertised_ip = public.map(IpAddr::V4);
+    // As in relay_command: a relay on any other interface would let a client
+    // reach this host's loopback services through it.
+    config.allow_loopback_peers = local_test && address.is_loopback();
+    Ok(config)
+}
 async fn binding(address: Ipv4Addr, port: u16) -> bool {
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0").await else {
         return false;
@@ -666,37 +689,31 @@ pub async fn run_with_assets(
         .behind(proxies),
     );
     let listener = TcpListener::bind(bind).await?;
-    let _node_relay = if let (Some(settings), Some(policy)) =
-        (&standard_settings, &state.node_policy)
-    {
-        let address = node_address().ok_or(public::SetupError(
-            "SPRY_RELAY_IP must name a reachable interface",
-        ))?;
-        let local_test = fixture_address(
-            address,
-            env::var("SPRY_LOCAL_TEST").as_deref() == Ok("true"),
-        );
-        let mut config = settings.relay_config(address, secret.as_bytes().to_vec())?;
-        let public = env::var("SPRY_PUBLIC_IP")
-            .ok()
-            .map(|value| value.parse::<Ipv4Addr>())
-            .transpose()?;
-        if !local_test && !public_v4(address) && !public.is_some_and(public_v4) {
-            return Err(public::SetupError(
-                "SPRY_RELAY_IP needs a public address or SPRY_PUBLIC_IP",
-            )
-            .into());
-        }
-        if public.is_some_and(|address| !public_v4(address)) {
-            return Err(public::SetupError("SPRY_PUBLIC_IP must be a public IPv4 address").into());
-        }
-        config.advertised_ip = public.map(IpAddr::V4);
-        config.allow_loopback_peers = local_test;
-        let relay = node_profile::Relay::start(config, state.clone(), policy.clone())?;
-        Some(relay)
-    } else {
-        None
-    };
+    let _node_relay =
+        if let (Some(settings), Some(policy)) = (&standard_settings, &state.node_policy) {
+            let address = node_address().ok_or(public::SetupError(
+                "SPRY_RELAY_IP must name a reachable interface",
+            ))?;
+            let local_test = fixture_address(
+                address,
+                env::var("SPRY_LOCAL_TEST").as_deref() == Ok("true"),
+            );
+            let public = env::var("SPRY_PUBLIC_IP")
+                .ok()
+                .map(|value| value.parse::<Ipv4Addr>())
+                .transpose()?;
+            let config = node_relay_config(
+                settings,
+                address,
+                secret.as_bytes().to_vec(),
+                local_test,
+                public,
+            )?;
+            let relay = node_profile::Relay::start(config, state.clone(), policy.clone())?;
+            Some(relay)
+        } else {
+            None
+        };
     let mut relay = if state.node_policy.is_none() {
         if let Some(settings) = &standard_settings {
             start_relay(&state, settings).await
@@ -882,6 +899,32 @@ mod tests {
         }
         assert!(!loopback_peers(arguments("127.0.0.1", false)));
         assert!(!loopback_peers(arguments("8.8.8.8", true)));
+    }
+
+    #[test]
+    fn only_a_loopback_fixture_node_relay_reaches_loopback_peers() {
+        let settings = standard::Settings::parse(None, None, None, None).unwrap();
+        let config = |address: &str, local_test: bool| {
+            let address: Ipv4Addr = address.parse().unwrap();
+            node_relay_config(
+                &settings,
+                address,
+                vec![7; 32],
+                fixture_address(address, local_test),
+                None,
+            )
+            .unwrap()
+        };
+        assert!(config("127.0.0.1", true).allow_loopback_peers);
+        for address in ["10.0.2.2", "172.17.0.4", "192.168.64.1"] {
+            let private = config(address, true);
+            assert_eq!(private.listen, format!("{address}:3478").parse().unwrap());
+            assert!(!private.allow_loopback_peers, "{address}");
+        }
+        assert!(!config("8.8.8.8", true).allow_loopback_peers);
+        assert!(!config("8.8.8.8", false).allow_loopback_peers);
+        let loopback = Ipv4Addr::LOCALHOST;
+        assert!(node_relay_config(&settings, loopback, vec![7; 32], false, None).is_err());
     }
 
     use super::*;
