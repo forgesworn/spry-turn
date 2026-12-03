@@ -2,6 +2,8 @@
 
 > Lightweight Rust STUN/TURN server, embeddable native relay and WASM packet codec. MIT; maintained by TheCryptoDonkey under ForgeSworn.
 
+Needs: Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
+
 Version 0.5.1. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
@@ -35,6 +37,8 @@ A lightweight standalone **STUN/TURN server in Rust**, an embeddable native
 library and a portable **WebAssembly packet codec**. UDP and TCP clients,
 optional TLS, coturn-compatible shared-secret credentials, bounded resources
 and no media stack. MIT licensed, copyright 2026 TheCryptoDonkey. The source and GitHub prereleases are public.
+
+**Needs:** Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
 [Documentation](https://github.com/forgesworn/spry-turn/blob/main/docs/README.md) · [Quick start](https://github.com/forgesworn/spry-turn/blob/main/docs/getting-started.md) ·
 [WebRTC and native integration](https://github.com/forgesworn/spry-turn/blob/main/docs/integration.md) ·
