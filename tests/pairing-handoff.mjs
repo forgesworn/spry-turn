@@ -38,6 +38,7 @@ try {
     await page.getByRole('button', { name: 'Pair with KithMoot', exact: true }).click();
     await page.locator('#handoff').waitFor({ state: 'visible' });
     assert.equal(page.url(), 'https://relay.example/');
+    assert.equal(await page.locator('#owner-check').isHidden(), true);
     assert.equal(await page.locator('#open-app').getAttribute('href'), 'kithmoot://join' + hash);
     assert.equal(await page.locator('#open-browser').getAttribute('href'), 'https://app.example/j/' + hash);
     await page.getByRole('button', { name: 'Copy pairing link', exact: true }).click();
@@ -59,6 +60,7 @@ try {
   }
   const context = await browser.newContext({ viewport: { width: 360, height: 800 } });
   let claimed = false;
+  let confirmations = 0;
   let statusRequests = 0;
   await context.addInitScript(() => {
     window.nostr = { signEvent: async event => ({ ...event, pubkey: '1'.repeat(64), id: '2'.repeat(64), sig: '3'.repeat(128) }) };
@@ -68,13 +70,20 @@ try {
     if (u.origin !== 'https://relay.example') throw new Error('Unexpected network request');
     if (u.pathname === '/v1/status') {
       statusRequests++;
-      return route.fulfill({ json: { ready: true, endpoint: u.origin, paired: claimed, message: 'Ready' } });
+      return route.fulfill({ json: { ready: true, endpoint: u.origin, paired: claimed, ownerCheck: true, message: 'Ready' } });
     }
     if (u.pathname === '/v1/pairings') {
       claimed = true;
       const expiresAt = Math.floor(Date.now() / 1000) + 100;
       const hash = '#spry=' + Buffer.from(JSON.stringify({ v: 1, endpoint: 'https://relay.example', code: 'a'.repeat(43), expiresAt })).toString('base64url');
       return route.fulfill({ json: { url: 'https://app.example/j/' + hash } });
+    }
+    if (u.pathname === '/v1/owner/confirm') {
+      assert.equal(route.request().method(), 'POST');
+      assert.ok(route.request().headers().authorization?.startsWith('Nostr '));
+      assert.deepEqual(route.request().postDataJSON(), { code: '01234567' });
+      confirmations++;
+      return route.fulfill({ status: 403, json: { error: 'Never echo this error' } });
     }
     const name = u.pathname === '/' ? '/index.html' : u.pathname;
     assert.ok(files.has(name));
@@ -88,6 +97,29 @@ try {
   assert.equal(await page.locator('#status').textContent(), 'KithMoot paired successfully.');
   assert.equal(await page.locator('#handoff').isHidden(), true);
   assert.equal(await page.locator('#pairing-link').inputValue(), '');
+  await page.locator('#owner-check summary').click();
+  await page.locator('#owner-code').fill('0123 4567');
+  await page.locator('#owner-confirm').click();
+  await page.waitForFunction(() => document.querySelector('#owner-result').textContent.includes('fresh code'));
+  assert.equal(confirmations, 1);
+  assert.equal(await page.locator('#owner-code').inputValue(), '');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.locator('#owner-code').fill('12345678');
+  await page.locator('#owner-check summary').click();
+  await page.waitForFunction(() => !document.querySelector('#owner-code').value);
+  assert.equal(await page.locator('#owner-result').textContent(), '');
+  await page.locator('#owner-check summary').click();
+  await page.evaluate(() => {
+    window.nostr.signEvent = event => new Promise(resolve => { window.releaseSignature = () => resolve(event); });
+  });
+  await page.locator('#owner-code').fill('01234567');
+  await page.locator('#owner-confirm').click();
+  await page.waitForFunction(() => !!window.releaseSignature);
+  await page.locator('#owner-check summary').click();
+  await page.evaluate(() => window.releaseSignature());
+  await page.waitForFunction(() => !document.querySelector('#owner-confirm').disabled);
+  assert.equal(confirmations, 1);
+  assert.equal(await page.locator('#owner-result').textContent(), '');
   const settledRequests = statusRequests;
   await page.waitForTimeout(2500);
   assert.equal(statusRequests, settledRequests);

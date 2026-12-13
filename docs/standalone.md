@@ -298,6 +298,34 @@ never enable it in a deployed node.
 
 ## Owner statistics and access administration
 
+### Check access to a standalone HTTPS relay
+
+When a paired device shows an eight-digit code in KithMoot Room privacy,
+open your own Spry page, choose **Confirm owner access**, enter the code
+and approve the signature. Return to KithMoot and choose **Check confirmation**.
+Only use a code you started on your own device. The check leaves existing
+calls, grants and pairings alone. It records that Spry accepted an owner
+action. It cannot establish who operates the host or what they log.
+
+The standard HTTPS service advertises `ownerCheck` through `/v1/status`.
+The following three requests use the existing signed HTTP transport.
+
+1. A paired app posts `pairing`, a fresh 32-byte lowercase hex `challenge`
+   and `action` set to `start` to `/v1/pairings/check-owner`. Spry returns
+   `v` equal to 1, the challenge, an eight-digit `code` string and
+   `expiresAt` in Unix seconds.
+2. A separately configured owner signs a POST to `/v1/owner/confirm` with
+   just `code`. The reply contains only `confirmed` set to true.
+3. The paired app repeats step 1 with the same challenge and `action` set
+   to `check`. A boolean `confirmed` replaces the code in the reply. A
+   successful read consumes it. A pending check may be retried manually.
+
+One in-memory check per pairing survives for at most two minutes. Replacement,
+unpairing or restarting Spry invalidates it. Closing the view in KithMoot
+discards the local result. Never put request bodies or codes in logs.
+
+### Statistics and grants
+
 Signed-owner `POST /v1/owner/stats` requests report active allocations,
 configured limits, connected mesh peers, aggregate forwarded/dropped counters
 and the counter start time in the private-node profile. Public mode returns

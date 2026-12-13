@@ -1,6 +1,7 @@
 const status = document.querySelector('#status');
 const base = new URL('./', import.meta.url);
 let endpoint, audience, privateRelay;
+const ownerCheck = document.querySelector('#owner-check');
 let pairingExpiresAt = 0, pairingTimer;
 function clearPairing() {
   clearTimeout(pairingTimer);
@@ -30,6 +31,7 @@ async function refreshStatus() {
     } else status.textContent = paired ? 'KithMoot is paired.' : state.message;
     endpoint = state.endpoint; audience = state.audience; privateRelay = state.privateRelay === true;
     ready = state.ready === true;
+    if (ownerCheck) ownerCheck.hidden = !(ready && paired && state.ownerCheck === true);
     document.querySelector('#pair').disabled = !ready;
     if (ready && location.hash === '#pairing') {
       history.replaceState(null, '', location.pathname);
@@ -40,19 +42,53 @@ async function refreshStatus() {
 }
 void refreshStatus();
 const hex = bytes => [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
-async function request(path, value = {}) {
+async function request(path, value = {}, current = () => true) {
   if (!window.nostr) throw new Error(document.body.dataset.ownerHelp || 'Connect your owner signing extension to pair Spry.');
   if (typeof endpoint !== 'string' || new URL(endpoint).protocol !== 'https:') throw new Error('Spry is still starting. Try again shortly.');
   const body = JSON.stringify(value), url = new URL(path, endpoint).href;
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
   const event = await window.nostr.signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), content: '',
     tags: [['u', url], ['method', 'POST'], ['payload', hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))))], ['nonce', nonce], ...(audience ? [['aud', audience]] : [])] });
+  if (!current()) throw new Error('Check closed.');
   const response = await fetch(new URL(path.slice(1), base), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Nostr ${btoa(JSON.stringify(event))}` },
     body, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(20000) });
   const result = await response.json();
   if (!response.ok) throw new Error(typeof result.error === 'string' ? result.error : 'Spry could not complete that. Try again.');
   return result;
 }
+if (ownerCheck) {
+  const input = document.querySelector('#owner-code');
+  const confirm = document.querySelector('#owner-confirm');
+  const result = document.querySelector('#owner-result');
+  let version = 0;
+  const clear = () => { version++; input.value = ''; result.textContent = ''; };
+  ownerCheck.ontoggle = () => { if (!ownerCheck.open) clear(); };
+  window.addEventListener('pagehide', clear);
+  confirm.onclick = async () => {
+    if (confirm.disabled || ownerCheck.hidden || !ownerCheck.open) return;
+    if (!/^[0-9]{4} ?[0-9]{4}$/.test(input.value)) {
+      result.textContent = 'Enter the eight digits shown in KithMoot.';
+      return;
+    }
+    const code = input.value.replace(' ', '');
+    clear();
+    const started = version;
+    const current = () => started === version && ownerCheck.open && !ownerCheck.hidden;
+    confirm.disabled = input.disabled = true;
+    result.textContent = 'Approve the check with your owner signer.';
+    try {
+      const reply = await request('/v1/owner/confirm', { code }, current);
+      if (reply.confirmed !== true) throw new Error();
+      if (current()) result.textContent = 'Confirmed. Return to KithMoot and choose Check confirmation.';
+    } catch {
+      if (current()) result.textContent = 'Check your owner signer and try a fresh code from KithMoot.';
+    } finally {
+      if (!current()) clear();
+      confirm.disabled = input.disabled = false;
+    }
+  };
+}
+
 async function action(button, run) {
   button.disabled = true; status.textContent = 'Waiting for your approval…';
   try { await run(); } catch (error) { status.textContent = error instanceof Error ? error.message : 'Please try again.'; }

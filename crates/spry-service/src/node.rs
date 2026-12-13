@@ -19,6 +19,7 @@ use std::{
 
 pub(crate) struct ServiceState {
     authority: Mutex<Authority>,
+    checks: Mutex<crate::owner_check::Checks>,
     private: RwLock<Option<Arc<PrivateBridge>>>,
     pub(crate) node_policy: Option<Arc<crate::node_profile::Policy>>,
     pub(crate) proxies: crate::proxy::ProxyPolicy,
@@ -27,6 +28,7 @@ impl ServiceState {
     pub(crate) fn new(authority: Authority) -> Self {
         Self {
             authority: Mutex::new(authority),
+            checks: Mutex::default(),
             private: RwLock::new(None),
             node_policy: None,
             proxies: crate::proxy::ProxyPolicy::Loopback,
@@ -35,6 +37,7 @@ impl ServiceState {
     pub(crate) fn node(authority: Authority, pairing: String) -> Self {
         Self {
             authority: Mutex::new(authority),
+            checks: Mutex::default(),
             private: RwLock::new(None),
             node_policy: Some(Arc::new(crate::node_profile::Policy::new(pairing))),
             proxies: crate::proxy::ProxyPolicy::Loopback,
@@ -55,6 +58,13 @@ impl ServiceState {
             .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?
             .clone())
     }
+    pub(crate) fn supports_owner_check(&self, auth: &Authority) -> Result<bool> {
+        Ok(self.node_policy.is_none()
+            && auth.config.ready
+            && auth.config.audience.is_none()
+            && auth.config.transport_endpoint.is_none()
+            && self.private()?.is_none())
+    }
     pub(crate) fn api(&self, key: &str, path: &str, body: &Value, now: u64) -> Result<Value> {
         if serde_json::to_vec(body)
             .map_err(|_| Refused(400, "Invalid request."))?
@@ -73,6 +83,16 @@ impl ServiceState {
             }
         }
         let private = self.private()?;
+        if matches!(path, "/v1/pairings/check-owner" | "/v1/owner/confirm") {
+            if !self.supports_owner_check(&authority)? {
+                return Err(Refused(404, "Not found."));
+            }
+            return self
+                .checks
+                .lock()
+                .map_err(|_| Refused(503, "Owner check unavailable."))?
+                .handle(&authority, key, path, body, now);
+        }
         if path == "/v1/owner/stats" {
             if !authority.config.owners.contains(key) {
                 return Err(Refused(403, "Node approval required."));
@@ -668,5 +688,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restarted, refreshed);
+    }
+}
+
+#[cfg(test)]
+mod owner_confirmation {
+    use super::*;
+    use spry_access::Config;
+
+    const DEVICE: &str = "/v1/pairings/check-owner";
+    const OWNER: &str = "/v1/owner/confirm";
+    const NOW: u64 = 1_800_000_000;
+    fn fixture() -> (ServiceState, String, String, String) {
+        let owner = Identity::from_secret(&[4; 32]).unwrap().public_key();
+        let key = Identity::from_secret(&[5; 32]).unwrap().public_key();
+        let mut config = Config::new(
+            "https://relay.example",
+            "https://calls.example/j/",
+            &owner,
+            &[7; 32],
+            None,
+        )
+        .unwrap();
+        config.ready = true;
+        let mut auth = Authority::new(config);
+        let id = auth.trust_pairing(&key, NOW).unwrap();
+        (ServiceState::new(auth), owner, key, id)
+    }
+
+    #[test]
+    fn only_a_separate_owner_can_confirm_once_for_the_requesting_device() {
+        let (service, owner, key, id) = fixture();
+        let start = json!({"pairing":id,"challenge":"b".repeat(64),"action":"start"});
+        let check = json!({"pairing":id,"challenge":"b".repeat(64),"action":"check"});
+        let request = service.api(&key, DEVICE, &start, NOW).unwrap();
+        assert_eq!(request["challenge"], start["challenge"]);
+        assert_eq!(request["expiresAt"], NOW + 120);
+        let code = request["code"].as_str().unwrap();
+        assert_eq!(code.len(), 8);
+        assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        let answer = json!({"code": code});
+        assert_eq!(service.api(&key, OWNER, &answer, NOW).unwrap_err().0, 403);
+        assert!(
+            service
+                .api(&owner, OWNER, &json!({"code":"123 45678"}), NOW)
+                .is_err()
+        );
+        assert_eq!(
+            service.api(&key, DEVICE, &check, NOW).unwrap()["confirmed"],
+            false
+        );
+        assert_eq!(
+            service.api(&owner, OWNER, &answer, NOW).unwrap(),
+            json!({"confirmed":true})
+        );
+        assert!(service.api(&owner, OWNER, &answer, NOW).is_err());
+        assert!(service.api(&owner, DEVICE, &check, NOW).is_err());
+        let mut other = check.clone();
+        other["challenge"] = json!("a".repeat(64));
+        assert!(service.api(&key, DEVICE, &other, NOW).is_err());
+        assert_eq!(
+            service.api(&key, DEVICE, &check, NOW + 1).unwrap(),
+            json!({"v":1,"challenge":start["challenge"],"confirmed":true,"expiresAt":NOW+120})
+        );
+        assert!(service.api(&key, DEVICE, &check, NOW + 1).is_err());
+    }
+
+    #[test]
+    fn confirmation_dies_on_restart_replacement_timeout_or_removal() {
+        let (service, owner, key, id) = fixture();
+        let mut start = json!({"pairing":id,"challenge":"short","action":"start"});
+        assert!(service.api(&key, DEVICE, &start, NOW).is_err());
+        start["challenge"] = json!("b".repeat(64));
+        let code = |t| json!({"code":service.api(&key,DEVICE,&start,t).unwrap()["code"]});
+        let first = code(NOW);
+        assert!(fixture().0.api(&owner, OWNER, &first, NOW).is_err());
+        let second = code(NOW + 1);
+        assert!(service.api(&owner, OWNER, &first, NOW + 2).is_err());
+        assert!(service.api(&owner, OWNER, &second, NOW + 121).is_err());
+        let third = code(NOW + 122);
+        service
+            .api(
+                &key,
+                "/v1/pairings/remove-self",
+                &json!({"id":id}),
+                NOW + 123,
+            )
+            .unwrap();
+        assert!(service.api(&owner, OWNER, &third, NOW + 124).is_err());
+    }
+
+    #[test]
+    fn approved_checks_expire_and_stay_bound_to_the_pairing() {
+        let (service, owner, key, id) = fixture();
+        let mut body = json!({"pairing":id,"challenge":"b".repeat(64),"action":"start"});
+        let request = service.api(&key, DEVICE, &body, NOW).unwrap();
+        service
+            .api(&owner, OWNER, &json!({"code":request["code"]}), NOW + 1)
+            .unwrap();
+        body["action"] = json!("check");
+        let other_key = Identity::from_secret(&[6; 32]).unwrap().public_key();
+        assert!(service.api(&other_key, DEVICE, &body, NOW + 2).is_err());
+        assert!(service.api(&key, DEVICE, &body, NOW + 120).is_err());
+    }
+
+    #[test]
+    fn refuse_managed_profiles_and_pairings_with_owner_keys() {
+        let (service, _, key, id) = fixture();
+        let body = json!({"pairing":id,"challenge":"b".repeat(64),"action":"start"});
+        service.lock().unwrap().config.owners.insert(key.clone());
+        assert!(service.api(&key, DEVICE, &body, NOW).is_err());
+        service.lock().unwrap().config.owners.remove(&key);
+        let managed = ServiceState::node(service.authority.into_inner().unwrap(), id);
+        assert!(managed.api(&key, DEVICE, &body, NOW).is_err());
     }
 }
