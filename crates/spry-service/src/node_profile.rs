@@ -245,6 +245,8 @@ impl Policy {
             "/v1/grants/devices"
                 | "/v1/grants/remove"
                 | "/v1/owner/grants/remove"
+                | "/v1/owner/confirm"
+                | "/v1/pairings/check-owner"
                 | "/v1/pairings/remove"
                 | "/v1/pairings/remove-self"
         );
@@ -496,6 +498,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(answer["confirmed"], true);
+    }
+
+    #[test]
+    fn owner_confirmation_stops_only_the_disposable_login() {
+        let (state, id, app) = standalone();
+        let now = crate::now();
+        let allow = state.node_policy.as_ref().unwrap().authorizer();
+        let device = key(3);
+        let regular = login(&state, &offer(&state, &id, &app, 1), &device);
+        let path = "/v1/pairings/check-owner";
+        let owner = "/v1/owner/confirm";
+        let begin = |n: u8| {
+            state.api(&app, path,
+            &json!({"pairing":id, "action":"start-probe","challenge":format!("{n:02x}").repeat(32)}), now).unwrap()
+        };
+        let original = begin(1);
+        let first = login(&state, original["grant"].as_str().unwrap(), &device);
+        assert!(allow(&first));
+        let test = begin(2);
+        assert!(!allow(&first));
+        assert!(
+            state
+                .api(&key(1), owner, &json!({"code":original["code"]}), now)
+                .is_err()
+        );
+        let grant = json!({"grant":test["grant"]});
+        let get = |k: &str, t| state.api(k, "/v1/credentials", &grant, t);
+        let initial = get(&device, now).unwrap();
+        let issued = initial["username"].as_str().unwrap();
+        assert_eq!(initial["expiresAt"], now + 120);
+        assert_eq!(initial["accessExpiresAt"], test["expiresAt"]);
+        assert_eq!(get(&key(5), now).unwrap_err().0, 403);
+        let repeated = get(&device, now + 1).unwrap();
+        assert_eq!(repeated["expiresAt"], now + 120);
+        let confirm = json!({"code":test["code"]});
+        assert_eq!(
+            state.api(&app, owner, &confirm, now + 2).unwrap_err().0,
+            403
+        );
+        assert!(allow(issued) && allow(&regular));
+        state.api(&key(1), owner, &confirm, now + 2).unwrap();
+        assert!(!allow(issued) && !allow(repeated["username"].as_str().unwrap()));
+        assert!(allow(&regular));
+        assert_eq!(get(&device, now + 3).unwrap_err().0, 403);
+        assert!(state.api(&key(1), owner, &confirm, now + 3).is_err());
+        let check = json!({"pairing":id, "action":"check","challenge":test["challenge"]});
+        let status = state.api(&app, path, &check, now + 3).unwrap();
+        assert_eq!(status["confirmed"], true);
+        assert_eq!(status.as_object().unwrap().len(), 4);
+        assert!(state.api(&app, path, &check, now + 3).is_err());
+    }
+
+    #[test]
+    fn owner_test_is_memory_only_and_requires_live_access() {
+        let (mut state, id, app) = standalone();
+        let now = crate::now();
+        let path = "/v1/pairings/check-owner";
+        let start = json!({"pairing":id, "action":"start-probe","challenge":"ca".repeat(32)});
+        let test = state.api(&app, path, &start, now).unwrap();
+        let temp =
+            std::env::temp_dir().join(format!("spry-owner-{}-{}.json", std::process::id(), now));
+        state.lock().unwrap().config.state_file = Some(temp.clone());
+        let regular = offer(&state, &id, &app, 2);
+        let saved = std::fs::read_to_string(&temp).unwrap();
+        let restored = state.lock().unwrap().restore();
+        std::fs::remove_file(temp).unwrap();
+        restored.unwrap();
+        let snapshot: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(snapshot["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["grants"][0]["scope"], "02".repeat(32));
+        assert!(!saved.contains(&regular));
+        assert!(!saved.contains(test["grant"].as_str().unwrap()));
+        let grant = json!({"grant":test["grant"]});
+        assert!(
+            state
+                .api(&key(3), "/v1/credentials", &grant, now + 120)
+                .is_err()
+        );
+        state.node_policy = None;
+        assert_eq!(state.api(&app, path, &start, now + 121).unwrap_err().0, 409);
     }
 
     #[test]

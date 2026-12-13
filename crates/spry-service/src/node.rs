@@ -92,11 +92,23 @@ impl ServiceState {
             if !self.supports_owner_check(&authority)? {
                 return Err(Refused(404, "Not found."));
             }
-            return self
+            let answer = self
                 .checks
                 .lock()
                 .map_err(|_| Refused(503, "Owner check unavailable."))?
-                .handle(&authority, key, path, body, now);
+                .handle(
+                    &mut authority,
+                    key,
+                    path,
+                    body,
+                    now,
+                    self.node_policy.is_some(),
+                )?;
+            // Publish removals to the packet loop before returning success.
+            if let Some(policy) = &self.node_policy {
+                policy.synchronise(&authority, key, path, body, &answer, now)?;
+            }
+            return Ok(answer);
         }
         if path == "/v1/owner/stats" {
             if !authority.config.owners.contains(key) {

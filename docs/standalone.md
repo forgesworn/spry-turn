@@ -320,6 +320,15 @@ The following three requests use the existing signed HTTP transport.
    to `check`. A boolean `confirmed` replaces the code in the reply. A
    successful read consumes it. A pending check may be retried manually.
 
+With live revocation enabled, **Test owner revocation** uses `start-probe`
+in step 1. The response adds a random `grant` for one temporary client key.
+It expires with the code, cannot renew and stays out of saved state and the
+owner's list of ordinary grants. KithMoot tests that the login works before
+showing the code. Step 2 revokes only this temporary grant and removes its
+forwarding permissions before returning. After step 3 the client checks that
+Spry refuses both a new login and reuse of the original login before expiry.
+A timeout leaves the result unverified.
+
 One in-memory check per pairing survives for at most two minutes. Replacement,
 unpairing or restarting Spry invalidates it. Closing the view in KithMoot
 discards the local result. Never put request bodies or codes in logs.

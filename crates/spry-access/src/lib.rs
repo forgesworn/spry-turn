@@ -320,6 +320,9 @@ struct Saved {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Grant {
+    // A standalone owner's test never survives a restart or renews.
+    #[serde(skip)]
+    owner_test: bool,
     pair: String,
     scope: String,
     salt: String,
@@ -420,6 +423,74 @@ impl Authority {
 
     pub fn has_pairings(&self) -> bool {
         !self.pairs.is_empty()
+    }
+
+    /// Create a short, memory-only grant on a standalone relay with live
+    /// revocation. No caller-selected scope or token. The ordinary login
+    /// path still checks credentials, membership, quota and expiry.
+    pub fn begin_owner_test(
+        &mut self,
+        pair: &str,
+        key: &str,
+        now: u64,
+        expires: u64,
+    ) -> Result<String> {
+        need(
+            self.pairing_authorises(pair, key)
+                && !self.config.owners.contains(key)
+                && self.config.ready
+                && !self.config.public
+                && self.config.seal != Seal::Required
+                && self.config.transport_endpoint.is_none()
+                && self.config.audience.is_none(),
+            403,
+            EXPIRED,
+        )?;
+        need(
+            expires > now && expires - now <= 120,
+            400,
+            "Invalid test expiry.",
+        )?;
+        self.sweep(now);
+        need(
+            self.grants.len() < 64 || self.grants.values().any(|g| g.owner_test && g.pair == pair),
+            429,
+            "Spry is already helping too many calls.",
+        )?;
+        let secret = token()?;
+        let id = hash(&secret);
+        need(
+            !self.grants.contains_key(&id),
+            503,
+            "Owner check unavailable.",
+        )?;
+        self.end_owner_test(pair);
+        self.grants.insert(
+            id,
+            Grant {
+                owner_test: true,
+                pair: pair.into(),
+                scope: String::new(),
+                salt: String::new(),
+                token: secret.clone(),
+                expires,
+                devices: HashMap::new(),
+                sealed: false,
+                members: Vec::new(),
+                used: HashMap::new(),
+                sponsors: HashMap::new(),
+            },
+        );
+        Ok(secret)
+    }
+
+    /// Called under the same lock as the owner's confirmation. A code
+    /// can never select a grant in use by a real file transfer or call.
+    pub fn end_owner_test(&mut self, pair: &str) -> bool {
+        let before = self.grants.len();
+        self.grants
+            .retain(|_, grant| !(grant.owner_test && grant.pair == pair));
+        self.grants.len() < before
     }
 
     /// A supervising node can require that only its keeper admits devices.
@@ -619,7 +690,12 @@ impl Authority {
         let bytes = serde_json::to_vec(&Saved {
             version: 1,
             pairs: self.pairs.values().cloned().collect(),
-            grants: self.grants.values().cloned().collect(),
+            grants: self
+                .grants
+                .values()
+                .filter(|g| !g.owner_test)
+                .cloned()
+                .collect(),
             transport_endpoint: self.config.transport_endpoint.clone(),
         })
         .map_err(|_| Refused(503, "Pairing could not be saved."))?;
@@ -922,7 +998,8 @@ impl Authority {
                     403,
                     "Node approval required.",
                 )?;
-                let mut grants: Vec<_> = self.grants.iter().collect();
+                let mut grants: Vec<_> =
+                    self.grants.iter().filter(|(_, g)| !g.owner_test).collect();
                 grants.sort_by_key(|(left, _)| *left);
                 Ok(json!({"grants":grants.into_iter().map(|(id, grant)| json!({
                     "id":id,
@@ -991,6 +1068,7 @@ impl Authority {
                 self.grants.insert(
                     id.clone(),
                     Grant {
+                        owner_test: false,
                         pair: pair.into(),
                         scope: scope.into(),
                         salt,
@@ -1050,6 +1128,14 @@ impl Authority {
                     403,
                     EXPIRED,
                 )?;
+                if grant.owner_test {
+                    need(
+                        deadline.is_some()
+                            && (grant.devices.is_empty() || grant.devices.contains_key(key)),
+                        403,
+                        EXPIRED,
+                    )?;
+                }
                 // Before the device limit, so an unlisted key on a sealed
                 // grant gets the expired refusal and takes no slot.
                 need(!enforced || grant.admits(key, now), 403, EXPIRED)?;
@@ -1060,7 +1146,7 @@ impl Authority {
                 )?;
                 grant.devices.insert(key.into(), now + 600);
                 let old = grant.expires;
-                if old - now < GRANT_TTL - 86400 {
+                if !grant.owner_test && old - now < GRANT_TTL - 86400 {
                     grant.expires = now + GRANT_TTL;
                 }
                 // A confirmed entry renews like the grant, at most once a
@@ -1153,7 +1239,11 @@ impl Authority {
             .get(&id)
             .filter(|grant| grant.expires > now)
             .ok_or(Refused(403, EXPIRED))?;
-        need(same(&current.pair, pair), 403, "Approval required.")?;
+        need(
+            !current.owner_test && same(&current.pair, pair),
+            403,
+            "Approval required.",
+        )?;
         need(
             self.revisions
                 .get(&id)
