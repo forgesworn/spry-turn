@@ -324,6 +324,38 @@ One in-memory check per pairing survives for at most two minutes. Replacement,
 unpairing or restarting Spry invalidates it. Closing the view in KithMoot
 discards the local result. Never put request bodies or codes in logs.
 
+### Stop forwarding when access is removed
+
+A standalone HTTPS pairing service can set `SPRY_LIVE_REVOCATION=true`.
+Enable it before starting a new service, or arrange a maintenance window
+to restart an existing one. Restarting interrupts active calls and file
+transfers. Keep the existing private state file. Use a dedicated relay
+listener and secret. Leave public mode off and leave `SPRY_PAIRING_KEY`
+unset. The service refuses this option in public, external grant desk and
+private mesh configurations. The supervised profile has separate controls.
+
+With the option on, the standard relay runs inside `spry-node`. The owner
+page shows the effect under **Manage paired devices**. An app can still
+create a paired grant in the usual way. Removing the grant stops future
+issuance and invalidates its already issued logins, including active
+allocations. Removing a pairing applies this to every grant under it. A
+fresh grant cannot reactivate an old login. A restart forgets all issued
+logins. Packets already in transit can still arrive. Revocation cannot
+erase received data or exclude a member from the application itself.
+
+For a safe check, use **Test relay access** in a disposable KithMoot
+private group. It uses its own temporary grant. Check that the relay
+refuses both a new login and reuse of the original test login. The
+`liveRevocation` field in `GET /v1/status` describes the configuration.
+Only a working connection before revocation and an explicit rejection
+afterwards demonstrate what the tested connection did. Neither identifies
+the host operator. Never send a pairing, a login or an owner code to an
+assistant.
+
+With the option off or unset, standard standalone deployments keep their
+separate relay process. They refuse new credentials for a removed grant
+but a previously issued login may keep working until expiry.
+
 ### Statistics and grants
 
 Signed-owner `POST /v1/owner/stats` requests report active allocations,
@@ -337,8 +369,9 @@ current access expiry and the number of devices issued credentials in the last
 ten minutes. It does not return room scopes, bearer grants or device keys.
 `POST /v1/owner/grants/remove` revokes one opaque grant and persists that
 revocation. Recent credential devices are not call attendance. Revocation stops
-credential renewal; existing TURN allocations can remain until their
-five-minute credentials expire.
+credential renewal. Standard standalone deployments without
+[live revocation](#stop-forwarding-when-access-is-removed) can retain
+existing allocations until their five-minute credentials expire.
 
 Run the independent packet test with `python3 tests/mesh.py --binary <Linux
 mesh-node example> --output .local/mesh.json`. `tests/home-flow.mjs` additionally

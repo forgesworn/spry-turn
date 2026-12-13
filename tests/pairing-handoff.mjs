@@ -39,6 +39,7 @@ try {
     await page.locator('#handoff').waitFor({ state: 'visible' });
     assert.equal(page.url(), 'https://relay.example/');
     assert.equal(await page.locator('#owner-check').isHidden(), true);
+    assert.match(await page.locator('#removal-effect').textContent(), /five minutes/);
     assert.equal(await page.locator('#open-app').getAttribute('href'), 'kithmoot://join' + hash);
     assert.equal(await page.locator('#open-browser').getAttribute('href'), 'https://app.example/j/' + hash);
     await page.getByRole('button', { name: 'Copy pairing link', exact: true }).click();
@@ -70,7 +71,7 @@ try {
     if (u.origin !== 'https://relay.example') throw new Error('Unexpected network request');
     if (u.pathname === '/v1/status') {
       statusRequests++;
-      return route.fulfill({ json: { ready: true, endpoint: u.origin, paired: claimed, ownerCheck: true, message: 'Ready' } });
+      return route.fulfill({ json: { ready: true, endpoint: u.origin, paired: claimed, ownerCheck: true, liveRevocation: true, message: 'Ready' } });
     }
     if (u.pathname === '/v1/pairings') {
       claimed = true;
@@ -95,6 +96,7 @@ try {
   await page.locator('#handoff').waitFor({ state: 'visible' });
   await page.waitForTimeout(3000);
   assert.equal(await page.locator('#status').textContent(), 'KithMoot paired successfully.');
+  assert.match(await page.locator('#removal-effect').textContent(), /stops its active calls and file transfers/);
   assert.equal(await page.locator('#handoff').isHidden(), true);
   assert.equal(await page.locator('#pairing-link').inputValue(), '');
   await page.locator('#owner-check summary').click();

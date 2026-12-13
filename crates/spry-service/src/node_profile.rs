@@ -1,4 +1,4 @@
-//! Strict standard profile for a keeper-controlled node. The HTTP authority
+//! Live access for keeper-controlled and standalone nodes. The HTTP authority
 //! and packet loop share a live username allowlist; no polling file or room
 //! key crosses into the packet relay.
 use crate::node::ServiceState;
@@ -37,7 +37,8 @@ struct MetricsSnapshot {
 }
 
 pub(crate) struct Policy {
-    pairing: String,
+    // Only an external grant desk supplies a pairing and requires a lease.
+    desk: Option<String>,
     view: Arc<RwLock<View>>,
     issued: Mutex<HashMap<String, Issued>>,
     healthy: Arc<AtomicBool>,
@@ -47,10 +48,25 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
-    pub fn deadline(&self, key: &str, body: &Value, now: u64) -> Result<u64> {
+    pub fn is_desk(&self) -> bool {
+        self.desk.is_some()
+    }
+    pub fn deadline(
+        &self,
+        authority: &Authority,
+        key: &str,
+        body: &Value,
+        now: u64,
+    ) -> Result<u64> {
         let token = body["grant"]
             .as_str()
             .ok_or(Refused(403, "Call access has expired."))?;
+        if !self.is_desk() {
+            // A limited mint gives every login a fresh random username.
+            return authority
+                .credential_deadline(token, key, now)
+                .ok_or(Refused(403, "Call access has expired."));
+        }
         self.view
             .read()
             .map_err(|_| Refused(503, "Unavailable."))?
@@ -60,9 +76,9 @@ impl Policy {
             .filter(|end| *end > now)
             .ok_or(Refused(403, "Call access has expired."))
     }
-    pub fn new(pairing: String) -> Self {
+    pub fn new(desk: Option<String>) -> Self {
         Self {
-            pairing,
+            desk,
             view: Arc::new(RwLock::new(View::default())),
             issued: Mutex::new(HashMap::new()),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -104,10 +120,11 @@ impl Policy {
     pub fn authorizer(&self) -> CredentialAuthorizer {
         let view = self.view.clone();
         let healthy = self.healthy.clone();
+        let needs_lease = self.is_desk();
         Arc::new(move |username| {
             healthy.load(Ordering::Acquire)
                 && view.read().is_ok_and(|view| {
-                    view.lease.is_some_and(|until| until > Instant::now())
+                    (!needs_lease || view.lease.is_some_and(|until| until > Instant::now()))
                         && view
                             .users
                             .get(username)
@@ -123,6 +140,11 @@ impl Policy {
         body: &Value,
         now: u64,
     ) -> Result<Option<Value>> {
+        let Some(pairing) = &self.desk else {
+            // The ordinary signed owner and pairing API still authorises
+            // each operation. No external desk, lease or metrics endpoints.
+            return Ok(None);
+        };
         match path {
             "/v1/credentials" => {
                 if !self.live() {
@@ -132,8 +154,8 @@ impl Policy {
             }
             "/v1/grants" | "/v1/grants/devices" | "/v1/grants/remove" | "/v1/node/lease"
             | "/v1/node/status" => {
-                if !authority.pairing_authorises(&self.pairing, key)
-                    || body.get("pairing").and_then(Value::as_str) != Some(self.pairing.as_str())
+                if !authority.pairing_authorises(pairing, key)
+                    || body.get("pairing").and_then(Value::as_str) != Some(pairing.as_str())
                 {
                     return Err(Refused(403, "Approval required."));
                 }
@@ -197,7 +219,7 @@ impl Policy {
             .view
             .write()
             .map_err(|_| Refused(503, "Unavailable."))?;
-        if path == "/v1/grants/devices" {
+        if self.is_desk() && path == "/v1/grants/devices" {
             let token = body["grant"]
                 .as_str()
                 .ok_or(Refused(400, "Invalid request."))?;
@@ -215,12 +237,32 @@ impl Policy {
         view.limits.retain(|(token, device), end| {
             *end > now && authority.credential_access(token, device, now)
         });
+        // A standalone login was capped at its membership deadline at
+        // issue. Recheck existing permissions on changes to membership,
+        // pairings and grants, never extending the original login.
+        let changed = matches!(
+            path,
+            "/v1/grants/devices"
+                | "/v1/grants/remove"
+                | "/v1/owner/grants/remove"
+                | "/v1/pairings/remove"
+                | "/v1/pairings/remove-self"
+        );
         issued.retain(|_, entry| {
-            entry.expires > now
-                && view
-                    .limits
-                    .get(&(entry.token.clone(), entry.device.clone()))
-                    .is_some_and(|end| *end > now)
+            if entry.expires <= now {
+                return false;
+            }
+            if !self.is_desk() {
+                return !changed || authority.credential_access(&entry.token, &entry.device, now);
+            }
+            let Some(end) = view
+                .limits
+                .get(&(entry.token.clone(), entry.device.clone()))
+            else {
+                return false;
+            };
+            entry.expires = entry.expires.min(*end);
+            true
         });
         if path == "/v1/credentials" {
             let username = answer["username"]
@@ -245,11 +287,7 @@ impl Policy {
         }
         view.users = issued
             .iter()
-            .filter_map(|(username, entry)| {
-                view.limits
-                    .get(&(entry.token.clone(), entry.device.clone()))
-                    .map(|end| (username.clone(), entry.expires.min(*end)))
-            })
+            .map(|(username, entry)| (username.clone(), entry.expires))
             .collect();
         self.healthy.store(true, Ordering::Release);
         Ok(())
@@ -270,7 +308,9 @@ impl Relay {
         // Browsers refresh this lease independently of their five-minute
         // login. A vanished NAT path must not hold a bounded relay port for
         // the remainder of that login while its replacement needs a port.
-        config.max_allocation_lifetime = 30;
+        if policy.is_desk() {
+            config.max_allocation_lifetime = 30;
+        }
         let mut server = Server::bind(config)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random)
@@ -349,6 +389,248 @@ mod tests {
     fn key(seed: u8) -> String {
         Identity::derive(&[seed; 32]).unwrap().public_key()
     }
+    fn standalone() -> (ServiceState, String, String) {
+        let mut config = Config::new(
+            "https://relay.example",
+            "https://calls.example/j/",
+            &key(1),
+            b"synthetic-test-secret-not-for-deployment",
+            None,
+        )
+        .unwrap();
+        config.ready = true;
+        let state = ServiceState::with_live_access(Authority::new(config), None);
+        let app = key(2);
+        let id = pair(&state, &app);
+        (state, id, app)
+    }
+
+    fn pair(state: &ServiceState, app: &str) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let invite = state
+            .api(&key(1), "/v1/pairings", &json!({}), crate::now())
+            .unwrap();
+        let link = invite["url"]
+            .as_str()
+            .unwrap()
+            .split_once("#spry=")
+            .unwrap()
+            .1;
+        let code: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(link).unwrap()).unwrap();
+        state
+            .api(
+                app,
+                "/v1/pairings/claim",
+                &json!({"code":code["code"]}),
+                crate::now(),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn offer(state: &ServiceState, id: &str, app: &str, n: u8) -> String {
+        state
+            .api(
+                app,
+                "/v1/grants",
+                &json!({"pairing":id,"scope":format!("{n:02x}").repeat(32)}),
+                crate::now(),
+            )
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn login(state: &ServiceState, token: &str, device: &str) -> String {
+        state
+            .api(
+                device,
+                "/v1/credentials",
+                &json!({"grant":token}),
+                crate::now(),
+            )
+            .unwrap()["username"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn standalone_keeps_pairing_and_owner_checks_without_a_desk_or_public_metrics() {
+        let (state, id, app) = standalone();
+        assert!(state.supports_owner_check(&state.lock().unwrap()).unwrap());
+        assert!(!state.desk_controlled());
+        for path in ["/v1/node/lease", "/v1/node/status"] {
+            assert!(
+                state
+                    .api(&app, path, &json!({"v":1,"pairing":id}), crate::now())
+                    .is_err()
+            );
+        }
+        let challenge = "ad".repeat(32);
+        let answer = state
+            .api(
+                &app,
+                "/v1/pairings/check-owner",
+                &json!({"pairing":id, "action":"start","challenge":challenge}),
+                crate::now(),
+            )
+            .unwrap();
+        state
+            .api(
+                &key(1),
+                "/v1/owner/confirm",
+                &json!({"code":answer["code"]}),
+                crate::now(),
+            )
+            .unwrap();
+        let answer = state
+            .api(
+                &app,
+                "/v1/pairings/check-owner",
+                &json!({"pairing":id, "action":"check","challenge":challenge}),
+                crate::now(),
+            )
+            .unwrap();
+        assert_eq!(answer["confirmed"], true);
+    }
+
+    #[test]
+    fn standalone_owner_and_app_can_revoke_only_the_selected_grant_or_pairing() {
+        for owner in [false, true] {
+            let (state, id, app) = standalone();
+            let other = key(4);
+            let second_id = pair(&state, &other);
+            let a = offer(&state, &id, &app, 1);
+            let b = offer(&state, &id, &app, 2);
+            let c = offer(&state, &second_id, &other, 1);
+            let device = key(3);
+            let first = login(&state, &a, &device);
+            let repeated = login(&state, &a, &device);
+            assert_ne!(first, repeated);
+            let same_pair = login(&state, &b, &device);
+            let separate = login(&state, &c, &device);
+            let allow = state.node_policy.as_ref().unwrap().authorizer();
+            assert!(allow(&first) && allow(&repeated) && allow(&same_pair) && allow(&separate));
+            assert!(!allow("unissued"));
+            assert_eq!(
+                state
+                    .api(
+                        &other,
+                        "/v1/grants/remove",
+                        &json!({"pairing":second_id,"grant":a}),
+                        crate::now()
+                    )
+                    .unwrap_err()
+                    .0,
+                403
+            );
+            assert!(allow(&first));
+            if owner {
+                state
+                    .api(
+                        &key(1),
+                        "/v1/owner/grants/remove",
+                        &json!({"id":spry_access::hash(&a)}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            } else {
+                state
+                    .api(
+                        &app,
+                        "/v1/grants/remove",
+                        &json!({"pairing":id,"grant":a}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            }
+            assert!(!allow(&first) && !allow(&repeated));
+            assert!(allow(&same_pair) && allow(&separate));
+            assert_eq!(
+                state
+                    .api(
+                        &device,
+                        "/v1/credentials",
+                        &json!({"grant":a}),
+                        crate::now()
+                    )
+                    .unwrap_err()
+                    .0,
+                403
+            );
+            let replaced = offer(&state, &id, &app, 1);
+            assert_ne!(replaced, a);
+            assert!(allow(&login(&state, &replaced, &device)));
+            assert!(!allow(&first));
+            if owner {
+                state
+                    .api(
+                        &key(1),
+                        "/v1/pairings/remove",
+                        &json!({"id":id}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            } else {
+                state
+                    .api(
+                        &app,
+                        "/v1/pairings/remove-self",
+                        &json!({"id":id}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            }
+            assert!(!allow(&same_pair) && allow(&separate));
+            assert!(!standalone().0.node_policy.as_ref().unwrap().authorizer()(
+                &separate
+            ));
+        }
+    }
+
+    #[test]
+    fn standalone_cuts_off_removed_devices_and_caps_a_vouched_login() {
+        let (state, id, app) = standalone();
+        let a = offer(&state, &id, &app, 1);
+        let device = key(3);
+        let guest = key(4);
+        let allow = state.node_policy.as_ref().unwrap().authorizer();
+        let cached = login(&state, &a, &guest);
+        let now = crate::now();
+        state.api(&app,"/v1/grants/devices",&json!({"v":1,"pairing":id,"grant":a,"revision":1,"add":[device],"remove":[],"seal":true}),now).unwrap();
+        assert!(!allow(&cached));
+        let original = login(&state, &a, &device);
+        state
+            .api(
+                &device,
+                "/v1/grants/vouch",
+                &json!({"v":1,"grant":a,"add":[guest]}),
+                now,
+            )
+            .unwrap();
+        let temporary = login(&state, &a, &guest);
+        assert!(allow(&temporary) && !allow(&cached));
+        state.api(&app,"/v1/grants/devices",&json!({"v":1,"pairing":id,"grant":a,"revision":2,"add":[],"remove":[device],"seal":true}),now).unwrap();
+        assert!(!allow(&original) && allow(&temporary));
+        let end = now + 86400;
+        let result = state
+            .api(&guest, "/v1/credentials", &json!({"grant":a}), end - 5)
+            .unwrap();
+        assert_eq!(result["expiresAt"], end);
+        assert!(!allow(&temporary));
+        assert_eq!(
+            state
+                .api(&guest, "/v1/credentials", &json!({"grant":a}), end)
+                .unwrap_err()
+                .0,
+            403
+        );
+    }
+
     fn fixture() -> (ServiceState, String, String) {
         let keeper = key(1);
         let mut config = Config::new(

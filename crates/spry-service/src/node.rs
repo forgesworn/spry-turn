@@ -35,13 +35,18 @@ impl ServiceState {
         }
     }
     pub(crate) fn node(authority: Authority, pairing: String) -> Self {
+        Self::with_live_access(authority, Some(pairing))
+    }
+    pub(crate) fn with_live_access(authority: Authority, desk: Option<String>) -> Self {
         Self {
-            authority: Mutex::new(authority),
-            checks: Mutex::default(),
-            private: RwLock::new(None),
-            node_policy: Some(Arc::new(crate::node_profile::Policy::new(pairing))),
-            proxies: crate::proxy::ProxyPolicy::Loopback,
+            node_policy: Some(Arc::new(crate::node_profile::Policy::new(desk))),
+            ..Self::new(authority)
         }
+    }
+    pub(crate) fn desk_controlled(&self) -> bool {
+        self.node_policy
+            .as_ref()
+            .is_some_and(|policy| policy.is_desk())
     }
     /// Serve behind the given proxies instead of the loopback default.
     pub(crate) fn behind(mut self, proxies: crate::proxy::ProxyPolicy) -> Self {
@@ -59,7 +64,7 @@ impl ServiceState {
             .clone())
     }
     pub(crate) fn supports_owner_check(&self, auth: &Authority) -> Result<bool> {
-        Ok(self.node_policy.is_none()
+        Ok(!self.desk_controlled()
             && auth.config.ready
             && auth.config.audience.is_none()
             && auth.config.transport_endpoint.is_none()
@@ -160,13 +165,13 @@ impl ServiceState {
         let deadline = if path == "/v1/credentials" {
             self.node_policy
                 .as_ref()
-                .map(|policy| policy.deadline(key, body, now))
+                .map(|policy| policy.deadline(&authority, key, body, now))
                 .transpose()?
         } else {
             None
         };
         let mut request_body = body.clone();
-        if self.node_policy.is_some() && path == "/v1/grants/devices" {
+        if self.desk_controlled() && path == "/v1/grants/devices" {
             if let Some(body) = request_body.as_object_mut() {
                 body.remove("expiration");
             }
