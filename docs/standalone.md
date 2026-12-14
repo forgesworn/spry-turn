@@ -329,7 +329,10 @@ forwarding permissions before returning. After step 3 the client checks that
 Spry refuses both a new login and reuse of the original login before expiry.
 A timeout leaves the result unverified.
 
-One in-memory check per pairing survives for at most two minutes. Replacement,
+One in-memory check per pairing lasts up to 115 seconds. The temporary
+test login uses the same deadline. This leaves five seconds for differences
+between clocks within the app’s two-minute limit. If the code fails to
+appear, check that the time on both devices is correct. Replacement,
 unpairing or restarting Spry invalidates it. Closing the view in KithMoot
 discards the local result. Never put request bodies or codes in logs.
 

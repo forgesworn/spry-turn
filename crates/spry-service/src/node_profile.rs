@@ -527,11 +527,12 @@ mod tests {
         let get = |k: &str, t| state.api(k, "/v1/credentials", &grant, t);
         let initial = get(&device, now).unwrap();
         let issued = initial["username"].as_str().unwrap();
-        assert_eq!(initial["expiresAt"], now + 120);
+        assert_eq!(initial["expiresAt"], now + 115);
+        assert_eq!(initial["expiresAt"], test["expiresAt"]);
         assert_eq!(initial["accessExpiresAt"], test["expiresAt"]);
         assert_eq!(get(&key(5), now).unwrap_err().0, 403);
         let repeated = get(&device, now + 1).unwrap();
-        assert_eq!(repeated["expiresAt"], now + 120);
+        assert_eq!(repeated["expiresAt"], initial["expiresAt"]);
         let confirm = json!({"code":test["code"]});
         assert_eq!(
             state.api(&app, owner, &confirm, now + 2).unwrap_err().0,
@@ -573,7 +574,7 @@ mod tests {
         let grant = json!({"grant":test["grant"]});
         assert!(
             state
-                .api(&key(3), "/v1/credentials", &grant, now + 120)
+                .api(&key(3), "/v1/credentials", &grant, now + 115)
                 .is_err()
         );
         state.node_policy = None;

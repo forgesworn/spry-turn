@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TTL: u64 = 120;
+// Clients reject an expiry more than two minutes ahead of their own
+// clock. Leave five seconds for clock differences without extending the
+// client window. The code and any test grant have the same deadline.
+const TTL: u64 = 115;
 const INVALID: Refused = Refused(400, "Invalid owner check.");
 const MISSING: Refused = Refused(403, "Start a new check in KithMoot.");
 const UNAVAILABLE: Refused = Refused(503, "Owner check unavailable.");

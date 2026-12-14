@@ -734,13 +734,26 @@ mod owner_confirmation {
     }
 
     #[test]
+    fn owner_code_fits_the_client_window_with_a_slightly_slow_clock() {
+        let (service, owner, key, id) = fixture();
+        let start = json!({"pairing":id,"challenge":"b".repeat(64),"action":"start"});
+        let request = service.api(&key, DEVICE, &start, NOW).unwrap();
+        let expires = request["expiresAt"].as_u64().unwrap();
+        for client_now in [NOW, NOW - 1, NOW - 5] {
+            assert!(client_now < expires && expires <= client_now + 120);
+        }
+        let confirm = json!({"code":request["code"]});
+        assert!(service.api(&owner, OWNER, &confirm, expires).is_err());
+    }
+
+    #[test]
     fn only_a_separate_owner_can_confirm_once_for_the_requesting_device() {
         let (service, owner, key, id) = fixture();
         let start = json!({"pairing":id,"challenge":"b".repeat(64),"action":"start"});
         let check = json!({"pairing":id,"challenge":"b".repeat(64),"action":"check"});
         let request = service.api(&key, DEVICE, &start, NOW).unwrap();
         assert_eq!(request["challenge"], start["challenge"]);
-        assert_eq!(request["expiresAt"], NOW + 120);
+        assert_eq!(request["expiresAt"], NOW + 115);
         let code = request["code"].as_str().unwrap();
         assert_eq!(code.len(), 8);
         assert!(code.bytes().all(|b| b.is_ascii_digit()));
@@ -766,7 +779,7 @@ mod owner_confirmation {
         assert!(service.api(&key, DEVICE, &other, NOW).is_err());
         assert_eq!(
             service.api(&key, DEVICE, &check, NOW + 1).unwrap(),
-            json!({"v":1,"challenge":start["challenge"],"confirmed":true,"expiresAt":NOW+120})
+            json!({"v":1,"challenge":start["challenge"],"confirmed":true,"expiresAt":NOW+115})
         );
         assert!(service.api(&key, DEVICE, &check, NOW + 1).is_err());
     }
@@ -782,7 +795,7 @@ mod owner_confirmation {
         assert!(fixture().0.api(&owner, OWNER, &first, NOW).is_err());
         let second = code(NOW + 1);
         assert!(service.api(&owner, OWNER, &first, NOW + 2).is_err());
-        assert!(service.api(&owner, OWNER, &second, NOW + 121).is_err());
+        assert!(service.api(&owner, OWNER, &second, NOW + 116).is_err());
         let third = code(NOW + 122);
         service
             .api(
@@ -806,7 +819,7 @@ mod owner_confirmation {
         body["action"] = json!("check");
         let other_key = Identity::from_secret(&[6; 32]).unwrap().public_key();
         assert!(service.api(&other_key, DEVICE, &body, NOW + 2).is_err());
-        assert!(service.api(&key, DEVICE, &body, NOW + 120).is_err());
+        assert!(service.api(&key, DEVICE, &body, NOW + 115).is_err());
     }
 
     #[test]
