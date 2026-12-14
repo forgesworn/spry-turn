@@ -313,6 +313,13 @@ impl Relay {
         if policy.is_desk() {
             config.max_allocation_lifetime = 30;
         }
+        // Explicit disposable fixtures only. No public status or per-user
+        // metrics. The test parent owns stdout and observes cumulative counts.
+        #[cfg(feature = "fixture-counts")]
+        let count_requests = !policy.is_desk()
+            && std::env::var("SPRY_FIXTURE_COUNTS").as_deref() == Ok("1")
+            && std::env::var("SPRY_LOCAL_TEST").as_deref() == Ok("true")
+            && matches!(config.listen.ip(), std::net::IpAddr::V4(ip) if crate::fixture_address(ip, true));
         let mut server = Server::bind(config)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random)
@@ -330,7 +337,20 @@ impl Relay {
         let thread = thread::Builder::new()
             .name("spry-node-turn".into())
             .spawn(move || {
+                #[cfg(feature = "fixture-counts")]
+                let mut previous = None;
                 while active.load(Ordering::Acquire) {
+                    #[cfg(feature = "fixture-counts")]
+                    if count_requests && previous != Some(server.fixture_counts()) {
+                        use std::io::Write;
+                        let counts = server.fixture_counts();
+                        if writeln!(std::io::stdout().lock(), "spry-fixture-counts {counts:?}")
+                            .is_err()
+                        {
+                            break;
+                        }
+                        previous = Some(counts);
+                    }
                     if server.poll_once(Duration::from_millis(50)).is_err() {
                         break;
                     }

@@ -336,6 +336,29 @@ appear, check that the time on both devices is correct. Replacement,
 unpairing or restarting Spry invalidates it. Closing the view in KithMoot
 discards the local result. Never put request bodies or codes in logs.
 
+### Count requests in a disposable local test
+
+For a local test of the embedded relay, build the node with
+`cargo build --locked --release -p spry-service --features fixture-counts --bin spry-node`.
+The ordinary build omits these counters. Use the test build only with
+disposable accounts. The harness must drain the child’s standard output
+throughout the test.
+
+The standalone test harness sets `SPRY_LOCAL_TEST=true`,
+`SPRY_LIVE_REVOCATION=true` and `SPRY_FIXTURE_COUNTS=1` on a loopback or
+private IPv4 listener. The relay writes a line starting with
+`spry-fixture-counts ` followed by an array of four cumulative totals at
+startup and whenever they change. The order is UDP Binding, stream
+Binding, UDP Allocate and stream Allocate. The counts include validly
+framed requests before admission, including retries. A relayed packet
+containing an inner check does not count as a request to this service.
+
+Start with four zeros and require a positive control on the same listener.
+Discard a run if the stream is missing, stops or resets. No client
+address, login, message or group is in these totals. Neither the public
+status nor the private metrics API changes. A listener can report only
+requests sent to that listener.
+
 ### Stop forwarding when access is removed
 
 A standalone HTTPS pairing service can set `SPRY_LIVE_REVOCATION=true`.

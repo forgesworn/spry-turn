@@ -3655,3 +3655,39 @@ fn a_challenge_nonce_verifies_the_address_it_was_sent_to() {
         None
     );
 }
+
+#[cfg(feature = "fixture-counts")]
+#[test]
+fn fixture_counts_separate_transports_and_ignore_inner_checks() {
+    let mut config = Config::local(vec![7; 32]);
+    config.listen.set_port(0);
+    let mut server = bind_server(config);
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = receiver.local_addr().unwrap();
+    let udp = Client::Datagram(peer);
+    let stream = Client::Stream(Token(3));
+    let binding = Builder::new(BINDING, 0, [2; 12]).finish(None);
+    let allocate = Builder::new(ALLOCATE, 0, [3; 12]).finish(None);
+    let mut inner = Builder::new(SEND, 1, [4; 12]);
+    inner.attr(DATA, &binding);
+    server.receive(udp, peer, &inner.finish(None));
+    let mut channel = vec![0x40, 0];
+    channel.extend_from_slice(&u16::try_from(binding.len()).unwrap().to_be_bytes());
+    channel.extend_from_slice(&binding);
+    assert_eq!(wire::channel(&channel), Some((0x4000, binding.as_slice())));
+    server.receive(stream, peer, &channel);
+    server.receive(udp, peer, &binding[..8]);
+    server.receive(
+        stream,
+        peer,
+        &Builder::new(BINDING, 2, [5; 12]).finish(None),
+    );
+    assert_eq!(server.fixture_counts(), [0; 4]);
+    server.receive(udp, peer, &binding);
+    assert_eq!(server.fixture_counts(), [1, 0, 0, 0]);
+    server.receive(stream, peer, &binding);
+    server.receive(udp, peer, &allocate);
+    server.receive(stream, peer, &allocate);
+    server.receive(stream, peer, &allocate);
+    assert_eq!(server.fixture_counts(), [1, 1, 1, 2]);
+}

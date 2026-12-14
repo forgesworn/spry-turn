@@ -220,6 +220,8 @@ pub struct RelayMetrics {
 
 #[derive(Default)]
 struct TransportCounters {
+    #[cfg(feature = "fixture-counts")]
+    requests: [u64; 4],
     udp_bytes: u64,
     stream_bytes: u64,
     stream_errors: u64,
@@ -935,6 +937,13 @@ impl Server {
     pub fn allocation_count(&self) -> usize {
         self.allocations.len()
     }
+    /// Test build only. Outer requests before admission, including retries.
+    /// Order: datagram Binding, stream Binding, datagram Allocate, stream Allocate.
+    #[cfg(feature = "fixture-counts")]
+    pub fn fixture_counts(&self) -> [u64; 4] {
+        self.transport.requests
+    }
+
     pub fn relay_metrics(&self) -> RelayMetrics {
         let udp_allocations = self
             .allocations
@@ -1784,6 +1793,15 @@ impl Server {
         }
         if m.class != 0 {
             return;
+        }
+        // Count only outer requests after framing. Connectivity checks
+        // inside ChannelData or a Send indication are relayed payload.
+        #[cfg(feature = "fixture-counts")]
+        if matches!(m.method, BINDING | ALLOCATE) {
+            let index = usize::from(m.method == ALLOCATE) * 2
+                + usize::from(matches!(client, Client::Stream(_)));
+            let count = &mut self.transport.requests[index];
+            *count = count.saturating_add(1);
         }
         if !self.admit_request(client, peer, &m, Instant::now(), unix_time) {
             return;

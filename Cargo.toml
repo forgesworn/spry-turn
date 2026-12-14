@@ -26,6 +26,7 @@ tls = ["runtime", "turn", "dep:rustls"]
 wasm = ["turn", "dep:wasm-bindgen"]
 direct-index = ["runtime", "turn"]
 connected-udp = ["direct-index", "dep:socket2"]
+fixture-counts = ["runtime", "turn"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]
