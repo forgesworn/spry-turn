@@ -9,7 +9,7 @@
 //! room grant is sealed (`SPRY_ROOM_SEAL=required`), and every network value
 //! is supplied explicitly: nothing is discovered or guessed.
 use crate::{
-    node::{ServiceState, relay_options},
+    node::{ServiceState, refusal_body, relay_options},
     now,
     public::SetupError,
     public_v4,
@@ -60,8 +60,9 @@ const STATUS_SECONDS: u64 = 5;
 /// allocation cap; every mapping is a router entry.
 pub(crate) const MAX_MAPPINGS: usize = 64;
 /// Room-grant paths, the only control paths this mode answers.
-const PATHS: [&str; 4] = [
+const PATHS: [&str; 5] = [
     "/v1/grants",
+    "/v1/grants/remove",
     "/v1/grants/devices",
     "/v1/grants/vouch",
     "/v1/credentials",
@@ -856,7 +857,7 @@ impl ControlHandler for Handler {
                 }
                 (200, body)
             }
-            Err(Refused(status, message)) => (status, json!({"error":message})),
+            Err(refusal) => refusal_body(refusal),
         }
     }
 }

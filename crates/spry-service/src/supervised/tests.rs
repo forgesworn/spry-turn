@@ -915,7 +915,6 @@ fn only_room_grant_paths_answer_and_grants_are_sealed_from_the_start() {
         "/v1/pairings",
         "/v1/pairings/list",
         "/v1/pairings/remove",
-        "/v1/grants/remove",
         "/v1/peers",
         "/v1/public/credentials",
         "/v1/status",
@@ -934,6 +933,52 @@ fn only_room_grant_paths_answer_and_grants_are_sealed_from_the_start() {
     }
     let (status, _) = ask(&handler, &key(3), "/v1/credentials", json!({"grant":token}));
     assert_eq!(status, 200);
+}
+
+#[test]
+fn supervised_grant_removal_ends_redemption() {
+    let scratch = Scratch::new();
+    let (handler, _, pairing) = handler(&scratch);
+    let host = key(2);
+    let (status, granted) = ask(
+        &handler,
+        &host,
+        "/v1/grants",
+        json!({"pairing":pairing,"scope":spry_access::hash("synthetic-room")}),
+    );
+    assert_eq!(status, 200, "{granted}");
+    let token = granted["token"].as_str().unwrap().to_owned();
+    let devices = json!({"v":1,"pairing":pairing,"grant":token,"add":[key(3)],"revision":1});
+    assert_eq!(ask(&handler, &host, "/v1/grants/devices", devices).0, 200);
+    let (status, issued) = ask(&handler, &key(3), "/v1/credentials", json!({"grant":token}));
+    assert_eq!(status, 200, "{issued}");
+
+    // Only the pairing's own key may remove, and the refusal carries a code.
+    let removal = json!({"pairing":pairing,"grant":token});
+    let (status, refused) = ask(&handler, &key(4), "/v1/grants/remove", removal.clone());
+    assert_eq!(
+        (status, refused),
+        (
+            403,
+            json!({"error":"Approval required.","code":"pairing-unknown"})
+        )
+    );
+    assert_eq!(
+        ask(&handler, &key(3), "/v1/credentials", json!({"grant":token})).0,
+        200,
+        "a refused removal leaves the grant"
+    );
+
+    let (status, removed) = ask(&handler, &host, "/v1/grants/remove", removal.clone());
+    assert_eq!((status, removed), (200, json!({"removed":true})));
+    let (status, refused) = ask(&handler, &key(3), "/v1/credentials", json!({"grant":token}));
+    assert_eq!(
+        (status, refused),
+        (403, json!({"error":"Call access has expired."}))
+    );
+    // Removing it again is not an error: the pairing still owns the answer.
+    let (status, again) = ask(&handler, &host, "/v1/grants/remove", removal);
+    assert_eq!((status, again), (200, json!({"removed":true})));
 }
 
 #[test]
