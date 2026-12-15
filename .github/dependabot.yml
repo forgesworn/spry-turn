@@ -1,7 +1,8 @@
-# Workflow actions are pinned by commit and the container base images by
-# digest, so neither moves by itself. Dependabot proposes each update as a
-# pull request that CI checks. Cargo dependencies stay pinned by hand: the
-# audit workflow reports advisories, and each bump is a reviewed change.
+# Workflow actions are pinned by commit, the container base images by digest
+# and the crates by exact version, so none of them moves by itself. Dependabot
+# proposes each update as a pull request that CI checks, and nothing here
+# merges one automatically: each bump is still a reviewed change. For crates
+# this replaces finding out from a red audit run.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -19,3 +20,38 @@ updates:
       interval: weekly
     commit-message:
       prefix: chore
+  - package-ecosystem: cargo
+    # Every lockfile the audit workflow checks.
+    directories:
+      - "/"
+      - "/fuzz"
+      - "/experiments/linux-batch"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: fix(deps)
+    groups:
+      # A dependency joins the first group whose patterns match. The RustCrypto
+      # crates share one `digest` version and cannot move one at a time.
+      rustcrypto:
+        patterns:
+          - "sha1"
+          - "sha2"
+          - "md-5"
+          - "hkdf"
+          - "hmac"
+          - "digest"
+          - "chacha20*"
+          - "cipher"
+          - "crypto-common"
+          - "block-buffer"
+        update-types: ["patch", "minor", "major"]
+      # serde, serde_core and serde_derive release in lockstep.
+      serde:
+        patterns:
+          - "serde"
+          - "serde_*"
+        update-types: ["patch", "minor", "major"]
+      cargo-minor:
+        update-types: ["patch", "minor"]
