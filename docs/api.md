@@ -150,13 +150,31 @@ Source: [crates/spry-access/src/lib.rs](../crates/spry-access/src/lib.rs).
 
 The `spry-node` service and `spry:` control channel pass these `POST`
 bodies to `Authority::handle` after the usual signed-request check, body
-limit and per-source and per-key rate limits. Every refusal is
-`{"error":"<message>"}` with the status shown.
+limit and per-source and per-key rate limits. `Authority::handle` and
+`handle_limited` return `Result<Value, Refusal>`, where
+`Refusal(status, message, code)` carries an optional code (`From<Refused>`
+converts a plain refusal). Every refusal is `{"error":"<message>"}` with the
+status shown, plus `"code"` when it has one, so a refusal with a code reads
+`{"error":"<message>","code":"<code>"}`. The `error` text is unchanged and
+deployed apps match it exactly; a client that wants to tell refusals apart
+reads `code` and treats a missing one as unknown. A node older than the codes
+sends none.
+
+| Code | Status and `error` | Raised by |
+|---|---|---|
+| `pairing-unknown` | 403 "Approval required." | `/v1/pairings/remove-self` and `/v1/grants/remove` when the signer does not hold the named pairing |
+| `pairing-unknown` | 403 "Spry is no longer paired. Pair it again." | `/v1/grants` for a pairing the signer does not hold |
+| `grant-other-pairing` | 403 "Approval required." | `/v1/grants/remove` naming a grant that belongs to another pairing |
+| `grants-full` | 429 "Spry is already helping too many calls." | `/v1/grants` for a new grant when the node holds 64 |
+
+Every other refusal, including the owner's `/v1/pairings/remove` 403, has no
+code. A grant that is already gone is not refused: `/v1/grants/remove`
+answers `{"removed":true}`.
 
 | Path | Signer | Body | Success |
 |---|---|---|---|
 | `/v1/grants` | Paired app | `{"pairing","scope"}` | `{"v":1,"endpoint","token","expiresAt"}`; one grant per pairing and scope, renewed in place |
-| `/v1/grants/remove` | Paired app | `{"pairing","grant"}` | `{"removed":true}`; drops the grant and its registered keys |
+| `/v1/grants/remove` | Paired app | `{"pairing","grant"}` | `{"removed":true}`; drops the grant and its registered keys. Also a `spry:` control path |
 | `/v1/grants/devices` | The pairing that owns the grant | `{"v":1,"pairing","grant","add":[...],"remove":[...],"seal":true,"revision":N}` | `{"v":1,"sealed":bool,"enforced":bool,"devices":N}` |
 | `/v1/grants/vouch` | A confirmed key on the grant | `{"v":1,"grant","add":[...]}` | `{"v":1,"added":N}` |
 | `/v1/credentials` | Any key, or a registered key when enforced | `{"grant"}` | TURN `urls`, `username`, `credential`, `expiresAt` (at most 5 minutes) and `accessExpiresAt` |

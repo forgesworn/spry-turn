@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Make `/v1/grants/remove` a `spry:` control path, in the standalone node
+  and in supervised mode, so a host can end a room grant it holds over the
+  control channel. Supervised mode answered it 404 before.
+- Add a stable `code` to three node refusals, beside the unchanged `error`
+  text: `pairing-unknown`, `grant-other-pairing` and `grants-full`, over
+  HTTP and over `spry:`. Other refusals carry none.
+- Public API change in `spry-access`: `Authority::handle` and
+  `Authority::handle_limited` now return `Result<Value, Refusal>`.
+  `Refusal(status, message, code)` is new, and `From<Refused>` converts a
+  plain refusal, so `?` still works on `Refused` results. An embedder that
+  matched `Refused(status, message)` on the answer matches
+  `Refusal(status, message, code)`; the `spry-ffi` crate is unaffected.
+
 ## 0.5.2 (18 December 2026)
 
 Public MIT prerelease through the existing native executable, Android
