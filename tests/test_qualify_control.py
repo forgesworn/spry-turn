@@ -76,7 +76,8 @@ class ControlQualificationTests(unittest.TestCase):
     def test_profiles_stay_inside_every_budget(self):
         # The probe must measure ordinary traffic, not refusals: 2,000 a second
         # is the smallest shared budget in either arm, and 5 a second the
-        # unverified allowance for one source.
+        # unverified allowance for one source, in the 0.5.1 candidate (it is
+        # now 20 a second, which the same bound stays inside).
         for profile in control.PROFILES:
             self.assertLess(profile["rate"], 2000)
             self.assertLessEqual(profile["rate"] / profile["sources"], 1)
