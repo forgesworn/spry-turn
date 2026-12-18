@@ -56,11 +56,19 @@ const VERIFIED_SOURCE_PER_SECOND: u64 = 20;
 const VERIFIED_SOURCE_BURST: u64 = 40;
 /// Other UDP requests, which carry no nonce for the sender's address, share a
 /// second budget. Each address (IPv6: each /64) is held to a small allowance
-/// within it, whatever the budget holds.
+/// within it, whatever the budget holds. A browser starts every new TURN port
+/// without a nonce (one port per peer connection, per network and per ICE
+/// restart) and also sends STUN Binding requests, which never carry one, from
+/// the same ports. In a KithMoot test each port sent about three of each, so
+/// renewals arrive in bursts from one address, and devices behind one address
+/// share the allowance. 20 a second (the verified
+/// per-source rate) with a burst of 100 admits such a burst. It also bounds
+/// what one address can have reflected at a spoofed victim: 20 challenges a
+/// second, burst 100, each 88 bytes plus the realm (100 with the default).
 const UNVERIFIED_REQUESTS_PER_SECOND: u64 = 2000;
 const UNVERIFIED_REQUEST_BURST: u64 = 2000;
-const UNVERIFIED_SOURCE_PER_SECOND: u64 = 5;
-const UNVERIFIED_SOURCE_BURST: u64 = 20;
+const UNVERIFIED_SOURCE_PER_SECOND: u64 = 20;
+const UNVERIFIED_SOURCE_BURST: u64 = 100;
 /// Slots in each per-source table. Sources whose hashes collide share one
 /// allowance; the tables are allocated once and never grow.
 const SOURCE_SLOTS: usize = 4096;

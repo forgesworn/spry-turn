@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.2 (18 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. It raises the per-address allowance
+for UDP requests without a nonce, so that devices behind one address keep
+their calls when their TURN logins renew together. In a seven-device test
+behind one address, 245 of 252 renewals kept their connection, against 196
+of 241 at the old allowance. It also moves `serde` off the yanked 1.0.229
+and `pin-project-lite` off the yanked 0.2.17. No qualification was run for
+this release, and it does not deploy a hosted relay.
+
+- Raise the per-address allowance for UDP requests that carry no nonce from
+  5 a second (burst 20) to 20 a second (burst 100), the verified per-address
+  rate. A browser sends such requests for every new TURN port it opens (one
+  per peer connection, per network and per ICE restart): its first Allocate,
+  retransmits, and STUN Binding requests from the same port, about three of
+  each per port in a KithMoot test. Renewals therefore arrive in bursts from
+  one address, and devices behind one address share the allowance, so the
+  excess was dropped silently and waited for the client's retransmits.
+  Behind a shared address, four times more first requests are now admitted
+  each second.
+- The most one address (IPv6: one /64) can have reflected at a spoofed victim
+  is now 20 challenges a second, burst 100, each 88 bytes plus the realm
+  (100 with the default realm). The challenge size is unchanged. The shared
+  budget for such requests, 2,000 a second (burst 2,000), is unchanged, so
+  the relay's total is unchanged. Nonce binding, authentication, the verified
+  budget and the per-allocation budgets are unchanged.
+- Only the two constants changed; the receive path is the same.
+- Dependencies: `serde` 1.0.230 and `serde_json` 1.0.157 (#95), and
+  `pin-project-lite` off the yanked 0.2.17 (#90).
+
 ## 0.5.1 (2 December 2026)
 
 Public MIT prerelease through the existing native executable, Android

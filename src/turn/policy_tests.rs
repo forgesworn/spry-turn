@@ -3226,12 +3226,224 @@ fn one_unconfirmed_source_is_held_to_its_allowance() {
     picker.avoid(&server, repeat);
     let newcomer = picker.next(&server);
     assert!(admitted(&mut server, &newcomer, &request, t0, unix));
-    // The allowance refills at 5 a second: one more request after 200 ms.
+    // The allowance refills at its per-second rate: after 200 ms, a fifth of
+    // that many more requests (four at 20 a second).
     let later = t0 + Duration::from_millis(200);
     let again = (0..100)
         .filter(|_| admitted(&mut server, repeat, &request, later, unix))
         .count();
-    assert_eq!(again, 1);
+    assert_eq!(again as u64, UNVERIFIED_SOURCE_PER_SECOND / 5);
+}
+
+/// Pins the shipped allowance by value. Every other test goes through the
+/// constants, so a later change would otherwise pass silently. The values bound
+/// what one address (IPv6: one /64) can have reflected at a spoofed victim:
+/// 20 challenges a second, burst 100, each 88 bytes plus the realm (100 with
+/// the default realm, so about 2 kB a second sustained and 10 kB at once).
+/// The relay-wide unverified budget is unchanged.
+#[test]
+fn the_unverified_source_allowance_is_pinned() {
+    assert_eq!(
+        (UNVERIFIED_SOURCE_PER_SECOND, UNVERIFIED_SOURCE_BURST),
+        (20, 100)
+    );
+    assert_eq!(
+        (UNVERIFIED_REQUESTS_PER_SECOND, UNVERIFIED_REQUEST_BURST),
+        (2000, 2000)
+    );
+}
+
+/// The whole receive path: requests past a source's burst are dropped without
+/// a reply, so the challenges one address draws are bounded by its burst plus
+/// what the allowance refills while the test runs.
+#[test]
+fn one_unconfirmed_address_draws_a_bounded_number_of_challenges() {
+    let mut server = budget_server();
+    // Replies go to a real loopback socket; the source the relay classifies
+    // is a synthetic address that is not on loopback.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let real = Client::Datagram(socket.local_addr().unwrap());
+    let peer: SocketAddr = "203.0.113.50:40000".parse().unwrap();
+    let sent = UNVERIFIED_SOURCE_BURST + 50;
+    let started = Instant::now();
+    for transaction in 0..sent {
+        server.receive(real, peer, &request(transaction as u8, None));
+    }
+    let mut challenges = 0u64;
+    let mut reply = [0; 2048];
+    while let Ok((length, _)) = socket.recv_from(&mut reply) {
+        let message = Message::parse(&reply[..length]).unwrap();
+        assert_eq!((message.method, message.class), (ALLOCATE, 3));
+        assert_eq!(length, 100);
+        challenges += 1;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let most = UNVERIFIED_SOURCE_BURST + (elapsed * UNVERIFIED_SOURCE_PER_SECOND as f64) as u64 + 1;
+    assert!(
+        challenges >= UNVERIFIED_SOURCE_BURST,
+        "{challenges} challenges for a burst of {UNVERIFIED_SOURCE_BURST}"
+    );
+    assert!(
+        challenges <= most,
+        "{challenges} challenges, more than the allowance gives in {elapsed:.3} s ({most})"
+    );
+}
+
+/// A cluster of renewals from devices behind one address, in virtual time.
+/// Each new TURN port sends a first Allocate without a nonce, then retries
+/// with the nonce the challenge carried.
+#[test]
+fn a_renewal_burst_behind_one_address_is_admitted() {
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let realm = server.config.realm.clone();
+    let ip = "203.0.113.40";
+    let ip_addr: IpAddr = ip.parse().unwrap();
+    let port = |index: u64| format!("{ip}:{}", 40_000 + index);
+    // Seven devices renewing in step, 12 first requests each at most.
+    let cluster = 84u64;
+    assert!(cluster <= UNVERIFIED_SOURCE_BURST);
+    for index in 0..cluster {
+        assert!(
+            admitted(
+                &mut server,
+                &port(index),
+                &request(index as u8, None),
+                t0,
+                unix
+            ),
+            "first request {index}"
+        );
+    }
+    // The retries carry the nonce and take the verified lane.
+    let nonce = server.nonces.issue(unix, ip_addr, &realm);
+    for index in 0..cluster {
+        assert!(
+            admitted(
+                &mut server,
+                &port(index),
+                &request(index as u8, Some(&nonce)),
+                t0,
+                unix
+            ),
+            "retry {index}"
+        );
+    }
+    // The next renewal, 240 s on, is admitted in full.
+    let (t1, unix1) = (t0 + Duration::from_secs(240), unix + 240);
+    for index in 0..cluster {
+        assert!(
+            admitted(
+                &mut server,
+                &port(index),
+                &request(index as u8, None),
+                t1,
+                unix1
+            ),
+            "second cluster {index}"
+        );
+    }
+    assert_eq!(server.relay_metrics().unverified_request_refusals, 0);
+}
+
+/// Past the burst, the excess waits for the client's retransmits and is
+/// admitted as the allowance refills.
+#[test]
+fn an_overrun_past_the_burst_clears_on_retransmits() {
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let port = |index: u64| format!("203.0.113.41:{}", 40_000 + index);
+    let over = 12u64;
+    let mut waiting: Vec<u64> = (0..UNVERIFIED_SOURCE_BURST + over)
+        .filter(|index| {
+            !admitted(
+                &mut server,
+                &port(*index),
+                &request(*index as u8, None),
+                t0,
+                unix,
+            )
+        })
+        .collect();
+    assert_eq!(waiting.len() as u64, over);
+    // Retransmits at +250 ms and +750 ms. The allowance has refilled a
+    // quarter of its rate by the first and half of it more by the second.
+    let mut retransmit = |waiting: &mut Vec<u64>, after_ms: u64| {
+        let at = t0 + Duration::from_millis(after_ms);
+        waiting.retain(|index| {
+            !admitted(
+                &mut server,
+                &port(*index),
+                &request(*index as u8, None),
+                at,
+                unix,
+            )
+        });
+    };
+    retransmit(&mut waiting, 250);
+    assert_eq!(
+        waiting.len() as u64,
+        over - UNVERIFIED_SOURCE_PER_SECOND / 4
+    );
+    retransmit(&mut waiting, 750);
+    assert!(waiting.is_empty(), "{waiting:?} still refused");
+}
+
+/// Ports do not buy a second allowance: one address on many ports is one
+/// source, which a design that exempted a new port's first request would not
+/// preserve.
+#[test]
+fn many_ports_from_one_address_share_one_allowance() {
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let plain = request(1, None);
+    let taken = (0..1_000u64)
+        .filter(|port| {
+            admitted(
+                &mut server,
+                &format!("203.0.113.42:{}", 40_000 + port),
+                &plain,
+                t0,
+                unix,
+            )
+        })
+        .count();
+    assert_eq!(taken as u64, UNVERIFIED_SOURCE_BURST);
+}
+
+/// Sources each within their allowance still cannot take more than the shared
+/// unverified budget holds: once its burst is spent, a second of fresh
+/// sources at full rate is admitted only as far as the budget refills.
+#[test]
+fn many_sources_cannot_take_more_than_the_shared_budget_refills() {
+    const _: () = assert!(UNVERIFIED_REQUEST_BURST % UNVERIFIED_SOURCE_BURST == 0);
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let plain = request(1, None);
+    let mut picker = SourcePicker::new();
+    for _ in 0..UNVERIFIED_REQUEST_BURST / UNVERIFIED_SOURCE_BURST {
+        let source = picker.next(&server);
+        for _ in 0..UNVERIFIED_SOURCE_BURST {
+            assert!(admitted(&mut server, &source, &plain, t0, unix));
+        }
+    }
+    let newcomer = picker.next(&server);
+    assert!(!admitted(&mut server, &newcomer, &plain, t0, unix));
+    // 200 fresh sources, each far inside its own allowance, over one second.
+    let fresh: Vec<String> = (0..200).map(|_| picker.next(&server)).collect();
+    let mut taken = 0;
+    for tick in 1..=10u64 {
+        let now = t0 + Duration::from_millis(100 * tick);
+        for source in &fresh {
+            for _ in 0..10 {
+                taken += u64::from(admitted(&mut server, source, &plain, now, unix));
+            }
+        }
+    }
+    assert_eq!(taken, UNVERIFIED_REQUESTS_PER_SECOND);
 }
 
 #[test]
@@ -3246,7 +3458,11 @@ fn a_nonce_holder_is_admitted_when_the_unconfirmed_budget_is_spent() {
     for fixed in [holder, other, other_value] {
         picker.avoid(&server, fixed);
     }
-    // Enough distinct sources to spend the whole unconfirmed budget.
+    // Enough distinct sources to spend the whole unconfirmed budget. The
+    // budget must divide exactly by one source's burst, or the last source
+    // would be refused part-way and the loop below would fail for a reason
+    // that has nothing to do with nonce holders.
+    const _: () = assert!(UNVERIFIED_REQUEST_BURST % UNVERIFIED_SOURCE_BURST == 0);
     let plain = request(1, None);
     let sources = UNVERIFIED_REQUEST_BURST / UNVERIFIED_SOURCE_BURST;
     for _ in 0..sources {
@@ -3515,8 +3731,9 @@ fn refusals_are_counted_per_lane() {
     assert_eq!(server.relay_metrics().unverified_request_refusals, 0);
     assert_eq!(server.relay_metrics().verified_request_refusals, 0);
     let plain = request(1, None);
-    // 25 requests from one unverified source: 20 admitted, 5 refused.
-    for _ in 0..25 {
+    // The burst plus 5 requests from one unverified source: the burst is
+    // admitted and 5 are refused.
+    for _ in 0..UNVERIFIED_SOURCE_BURST + 5 {
         admitted(&mut server, "203.0.113.5:40000", &plain, t0, unix);
     }
     let metrics = server.relay_metrics();

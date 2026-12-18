@@ -141,6 +141,11 @@ Those allowances live in 4,096 hashed slots, so sources can share one; at
 1 a second each, six sources would have to share a slot before any request
 was refused.
 
+Note (18 December 2026): the unverified per-source allowance is now 20 a
+second (burst 100), so the figures above describe the 0.5.1 candidate. The
+protocol stands as predeclared, because 1 request a second per source is
+inside every allowance.
+
 Each profile runs four pairs in the order AB, BA, AB, BA, where A is the
 baseline and B the candidate. There are no row replacements, outlier
 removals or repeated campaigns.

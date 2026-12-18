@@ -113,10 +113,15 @@ they can cause:
   before an address over its allowance can draw again.
 - Every other UDP request, which includes a client's first request to a
   relay, shares a separate budget of 2,000 a second (burst 2,000). Each
-  address, or IPv6 /64, may use at most 5 a second (burst 20) of it. A client
-  needs one such request when it first contacts the relay and then holds a
-  nonce for 10 minutes. Clients that offer TCP or TLS as well as UDP are not
-  affected by the UDP budget when they use those transports.
+  address, or IPv6 /64, may use at most 20 a second (burst 100) of it. A
+  client needs such a request each time it starts without a nonce for its
+  address, then holds the nonce for 10 minutes. A browser sends several for
+  every new TURN port it opens (one port per peer connection, per network and
+  per ICE restart): its first Allocate, retransmits, and STUN Binding
+  requests from the same port, which never carry a nonce. Renewals therefore
+  arrive in bursts, and several devices behind one
+  address share the allowance. Clients that offer TCP or TLS as well as UDP
+  are not affected by the UDP budget when they use those transports.
 
 IPv4-mapped IPv6 addresses count as IPv4, and other IPv6 addresses are
 grouped by /64. Per-address allowances live in two fixed tables of 4,096
@@ -128,7 +133,9 @@ the library's `relay_metrics()` as `unverified_request_refusals` and
 Relayed payload, ChannelData and Send indications use none of these
 budgets. The challenge a relay sends in reply
 to a request without credentials is 88 bytes plus the realm, rounded up to a
-multiple of four, so a short realm keeps it small.
+multiple of four, so a short realm keeps it small. One address can therefore
+draw at most 20 challenges a second (burst 100), about 2 kB a second with the
+default realm, however many source ports it uses.
 
 UDP must reach the relay with client source addresses preserved, for
 example by using host networking. Behind a forwarder that rewrites every
@@ -140,7 +147,7 @@ address and so share its allowances. This applies to a UDP proxy, to some
 container runtimes' published ports, to a large shared NAT, and to clients
 behind a TCP or SNI proxy, which all appear as the proxy's address. In
 particular, all new UDP clients behind one such address share the
-per-address allowance for requests without a nonce: 5 a second, burst 20.
+per-address allowance for requests without a nonce: 20 a second, burst 100.
 Clients that already hold a nonce are not held to it.
 
 A TCP/TLS connection without an allocation is closed after 15 seconds, and
