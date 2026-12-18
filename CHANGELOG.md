@@ -4,12 +4,14 @@
 
 - Raise the per-address allowance for UDP requests that carry no nonce from
   5 a second (burst 20) to 20 a second (burst 100), the verified per-address
-  rate. A browser sends such a request for every new TURN port it opens: one
-  per peer connection, per network and per ICE restart. Renewals therefore
-  arrive in bursts from one address, and devices behind one address share the
-  allowance, so the excess was dropped silently and waited for the client's
-  retransmits. Behind a shared address, four times more first requests are
-  now admitted each second.
+  rate. A browser sends such requests for every new TURN port it opens (one
+  per peer connection, per network and per ICE restart): its first Allocate,
+  retransmits, and STUN Binding requests from the same port, about three of
+  each per port in a KithMoot test. Renewals therefore arrive in bursts from
+  one address, and devices behind one address share the allowance, so the
+  excess was dropped silently and waited for the client's retransmits.
+  Behind a shared address, four times more first requests are now admitted
+  each second.
 - The most one address (IPv6: one /64) can have reflected at a spoofed victim
   is now 20 challenges a second, burst 100, each 88 bytes plus the realm
   (100 with the default realm). The challenge size is unchanged. The shared

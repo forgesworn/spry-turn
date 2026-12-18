@@ -115,9 +115,11 @@ they can cause:
   relay, shares a separate budget of 2,000 a second (burst 2,000). Each
   address, or IPv6 /64, may use at most 20 a second (burst 100) of it. A
   client needs such a request each time it starts without a nonce for its
-  address, then holds the nonce for 10 minutes. A browser sends one for every
-  new TURN port it opens: one per peer connection, per network and per ICE
-  restart. Renewals therefore arrive in bursts, and several devices behind one
+  address, then holds the nonce for 10 minutes. A browser sends several for
+  every new TURN port it opens (one port per peer connection, per network and
+  per ICE restart): its first Allocate, retransmits, and STUN Binding
+  requests from the same port, which never carry a nonce. Renewals therefore
+  arrive in bursts, and several devices behind one
   address share the allowance. Clients that offer TCP or TLS as well as UDP
   are not affected by the UDP budget when they use those transports.
 

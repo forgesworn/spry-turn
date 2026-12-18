@@ -57,9 +57,11 @@ const VERIFIED_SOURCE_BURST: u64 = 40;
 /// Other UDP requests, which carry no nonce for the sender's address, share a
 /// second budget. Each address (IPv6: each /64) is held to a small allowance
 /// within it, whatever the budget holds. A browser starts every new TURN port
-/// without a nonce: one port per peer connection, per network and per ICE
-/// restart, so its renewals arrive in bursts from one address, and devices
-/// behind one address share the allowance. 20 a second (the verified
+/// without a nonce (one port per peer connection, per network and per ICE
+/// restart) and also sends STUN Binding requests, which never carry one, from
+/// the same ports. In a KithMoot test each port sent about three of each, so
+/// renewals arrive in bursts from one address, and devices behind one address
+/// share the allowance. 20 a second (the verified
 /// per-source rate) with a burst of 100 admits such a burst. It also bounds
 /// what one address can have reflected at a spoofed victim: 20 challenges a
 /// second, burst 100, each 88 bytes plus the realm (100 with the default).
