@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 (18 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. It raises the per-address allowance
+for UDP requests without a nonce, so that devices behind one address keep
+their calls when their TURN logins renew together. In a seven-device test
+behind one address, 245 of 252 renewals kept their connection, against 196
+of 241 at the old allowance. It also moves `serde` off the yanked 1.0.229
+and `pin-project-lite` off the yanked 0.2.17. No qualification was run for
+this release, and it does not deploy a hosted relay.
 
 - Raise the per-address allowance for UDP requests that carry no nonce from
   5 a second (burst 20) to 20 a second (burst 100), the verified per-address
@@ -18,8 +27,9 @@
   budget for such requests, 2,000 a second (burst 2,000), is unchanged, so
   the relay's total is unchanged. Nonce binding, authentication, the verified
   budget and the per-allocation budgets are unchanged.
-- Only the two constants changed; the receive path is the same. No
-  qualification was run for this change, as for 0.5.1.
+- Only the two constants changed; the receive path is the same.
+- Dependencies: `serde` 1.0.230 and `serde_json` 1.0.157 (#95), and
+  `pin-project-lite` off the yanked 0.2.17 (#90).
 
 ## 0.5.1 (2 December 2026)
 

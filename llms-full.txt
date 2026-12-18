@@ -4,7 +4,7 @@
 
 Needs: Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
-Version 0.5.1. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
+Version 0.5.2. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
 
@@ -4327,7 +4327,16 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
 
 # Changelog
 
-## Unreleased
+## 0.5.2 (18 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. It raises the per-address allowance
+for UDP requests without a nonce, so that devices behind one address keep
+their calls when their TURN logins renew together. In a seven-device test
+behind one address, 245 of 252 renewals kept their connection, against 196
+of 241 at the old allowance. It also moves `serde` off the yanked 1.0.229
+and `pin-project-lite` off the yanked 0.2.17. No qualification was run for
+this release, and it does not deploy a hosted relay.
 
 - Raise the per-address allowance for UDP requests that carry no nonce from
   5 a second (burst 20) to 20 a second (burst 100), the verified per-address
@@ -4345,8 +4354,9 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
   budget for such requests, 2,000 a second (burst 2,000), is unchanged, so
   the relay's total is unchanged. Nonce binding, authentication, the verified
   budget and the per-allocation budgets are unchanged.
-- Only the two constants changed; the receive path is the same. No
-  qualification was run for this change, as for 0.5.1.
+- Only the two constants changed; the receive path is the same.
+- Dependencies: `serde` 1.0.230 and `serde_json` 1.0.157 (#95), and
+  `pin-project-lite` off the yanked 0.2.17 (#90).
 
 ## 0.5.1 (2 December 2026)
 
