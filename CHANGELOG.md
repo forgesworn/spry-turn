@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.3 (19 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. A host paired over `spry:` can now
+end a room grant through the control channel, which the supervised relay
+answered 404 before, and three refusals carry a stable `code` beside their
+unchanged text. KithMoot needs the first so that stopping sharing a
+built-in call relay in a room takes effect. No qualification was run for
+this release, and it does not deploy a hosted relay.
+
+- Make `/v1/grants/remove` a `spry:` control path, in the standalone node
+  and in supervised mode, so a host can end a room grant it holds over the
+  control channel. Supervised mode answered it 404 before.
+- Add a stable `code` to three node refusals, beside the unchanged `error`
+  text: `pairing-unknown`, `grant-other-pairing` and `grants-full`, over
+  HTTP and over `spry:`. Other refusals carry none.
+- Public API change in `spry-access`: `Authority::handle` and
+  `Authority::handle_limited` now return `Result<Value, Refusal>`.
+  `Refusal(status, message, code)` is new, and `From<Refused>` converts a
+  plain refusal, so `?` still works on `Refused` results. An embedder that
+  matched `Refused(status, message)` on the answer matches
+  `Refusal(status, message, code)`; the `spry-ffi` crate is unaffected.
+- Regenerate `THIRD_PARTY_LICENSES.txt` for the locked dependency versions
+  (`serde` 1.0.230, `serde_json` 1.0.157, `pin-project-lite` 0.2.19). The
+  0.5.2 archives listed the versions before their updates; the licences are
+  the same.
+
 ## 0.5.2 (18 December 2026)
 
 Public MIT prerelease through the existing native executable, Android

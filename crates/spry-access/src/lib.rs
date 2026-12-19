@@ -67,6 +67,16 @@ const DEVICE_LIMIT: &str = "This call has reached its device limit.";
 pub type Result<T> = std::result::Result<T, Refused>;
 #[derive(Debug)]
 pub struct Refused(pub u16, pub &'static str);
+/// A refusal with an optional stable, machine-readable code. The message is
+/// the text deployed apps match exactly and never changes; the code lets a
+/// newer app tell refusals apart without parsing it.
+#[derive(Debug)]
+pub struct Refusal(pub u16, pub &'static str, pub Option<&'static str>);
+impl From<Refused> for Refusal {
+    fn from(Refused(status, message): Refused) -> Self {
+        Self(status, message, None)
+    }
+}
 /// One per-minute bucket in a table of at most 256, refusing with a generic
 /// message. `reserved` callers are admitted even when the table is full.
 fn count(
@@ -89,6 +99,19 @@ fn need(ok: bool, status: u16, message: &'static str) -> Result<()> {
         Ok(())
     } else {
         Err(Refused(status, message))
+    }
+}
+/// `need`, for a refusal that carries a code.
+fn need_coded(
+    ok: bool,
+    status: u16,
+    message: &'static str,
+    code: &'static str,
+) -> std::result::Result<(), Refusal> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Refusal(status, message, Some(code)))
     }
 }
 pub fn hex(bytes: &[u8]) -> String {
@@ -815,7 +838,13 @@ impl Authority {
         self.replays.insert(event.id, event.created_at + 60);
         Ok(event.pubkey)
     }
-    pub fn handle(&mut self, path: &str, key: &str, body: &Value, now: u64) -> Result<Value> {
+    pub fn handle(
+        &mut self,
+        path: &str,
+        key: &str,
+        body: &Value,
+        now: u64,
+    ) -> std::result::Result<Value, Refusal> {
         self.handle_limited(path, key, body, now, None)
     }
     /// A trusted host may shorten a credential to its independently verified
@@ -827,7 +856,7 @@ impl Authority {
         body: &Value,
         now: u64,
         deadline: Option<u64>,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, Refusal> {
         self.sweep(now);
         need(body.is_object(), 400, "Invalid request.")?;
         match path {
@@ -867,7 +896,7 @@ impl Authority {
                 self.pairs.insert(pair.id.clone(), pair.clone());
                 if self.save().is_err() {
                     self.pairs.remove(&pair.id);
-                    return Err(Refused(503, "Pairing could not be saved. Pair again."));
+                    return Err(Refused(503, "Pairing could not be saved. Pair again.").into());
                 }
                 Ok(json!({"version":1,"id":pair.id,"endpoint":self.advertised_endpoint()}))
             }
@@ -889,7 +918,11 @@ impl Authority {
                 } else {
                     self.config.owners.contains(key)
                 };
-                need(authorised, 403, "Approval required.")?;
+                if path.ends_with("remove-self") {
+                    need_coded(authorised, 403, "Approval required.", "pairing-unknown")?;
+                } else {
+                    need(authorised, 403, "Approval required.")?;
+                }
                 let old = self.pairs.remove(id);
                 // Its grants, and their registered keys, leave the saved
                 // state in the same write.
@@ -901,7 +934,7 @@ impl Authority {
                         self.pairs.insert(id.into(), old);
                     }
                     self.grants.extend::<HashMap<String, Grant>>(dropped);
-                    return Err(Refused(503, "The pairing could not be removed."));
+                    return Err(Refused(503, "The pairing could not be removed.").into());
                 }
                 self.sweep(now);
                 Ok(json!({"removed":true}))
@@ -934,17 +967,18 @@ impl Authority {
                     if let Some(old) = old {
                         self.grants.insert(id.into(), old);
                     }
-                    return Err(Refused(503, "Call access could not be revoked."));
+                    return Err(Refused(503, "Call access could not be revoked.").into());
                 }
                 Ok(json!({"removed":true}))
             }
             "/v1/grants" => {
                 let pair = text(body, "pairing")?;
                 let scope = text(body, "scope")?;
-                need(
+                need_coded(
                     self.pairs.get(pair).is_some_and(|p| p.key == key),
                     403,
                     "Spry is no longer paired. Pair it again.",
+                    "pairing-unknown",
                 )?;
                 need(is_key(scope), 400, "Invalid request.")?;
                 if let Some(id) = self
@@ -962,17 +996,18 @@ impl Authority {
                             .get_mut(&id)
                             .ok_or(Refused(503, "Unavailable."))?
                             .expires = old;
-                        return Err(Refused(503, "Call access could not be saved."));
+                        return Err(Refused(503, "Call access could not be saved.").into());
                     }
                     let grant = &self.grants[&id];
                     return Ok(
                         json!({"v":1,"endpoint":self.advertised_endpoint(),"token":grant.token,"expiresAt":grant.expires}),
                     );
                 }
-                need(
+                need_coded(
                     self.grants.len() < 64,
                     429,
                     "Spry is already helping too many calls.",
+                    "grants-full",
                 )?;
                 let salt = token()?;
                 let token = self.grant_token(pair, scope, &salt)?;
@@ -995,35 +1030,37 @@ impl Authority {
                 );
                 if self.save().is_err() {
                     self.grants.remove(&id);
-                    return Err(Refused(503, "Call access could not be saved."));
+                    return Err(Refused(503, "Call access could not be saved.").into());
                 }
                 Ok(result)
             }
             "/v1/grants/remove" => {
                 let pair = text(body, "pairing")?;
                 let token = text(body, "grant")?;
-                need(
+                need_coded(
                     self.pairs.get(pair).is_some_and(|p| p.key == key),
                     403,
                     "Approval required.",
+                    "pairing-unknown",
                 )?;
                 let id = hash(token);
-                need(
+                need_coded(
                     self.grants.get(&id).is_none_or(|g| g.pair == pair),
                     403,
                     "Approval required.",
+                    "grant-other-pairing",
                 )?;
                 let old = self.grants.remove(&id);
                 if self.save().is_err() {
                     if let Some(old) = old {
                         self.grants.insert(id, old);
                     }
-                    return Err(Refused(503, "Call access could not be revoked."));
+                    return Err(Refused(503, "Call access could not be revoked.").into());
                 }
                 Ok(json!({"removed":true}))
             }
-            "/v1/grants/devices" => self.register(key, body, now),
-            "/v1/grants/vouch" => self.vouch(key, body, now),
+            "/v1/grants/devices" => self.register(key, body, now).map_err(Into::into),
+            "/v1/grants/vouch" => self.vouch(key, body, now).map_err(Into::into),
             "/v1/credentials" => {
                 need(deadline.is_none_or(|end| end > now), 403, EXPIRED)?;
                 need(self.config.ready, 503, self.config.readiness)?;
@@ -1078,7 +1115,7 @@ impl Authority {
                     ) {
                         member.1 = lease;
                     }
-                    return Err(Refused(503, "Call access could not be renewed."));
+                    return Err(Refused(503, "Call access could not be renewed.").into());
                 }
                 let mut mac = Hmac::<Sha256>::new_from_slice(&self.config.secret)
                     .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
@@ -1099,7 +1136,7 @@ impl Authority {
                     json!({"urls":self.config.urls,"username":username,"credential":STANDARD.encode(mac.finalize().into_bytes()),"issuedAt":now,"expiresAt":expires,"accessExpiresAt":access_expires}),
                 )
             }
-            _ => Err(Refused(404, "Not found.")),
+            _ => Err(Refused(404, "Not found.").into()),
         }
     }
 

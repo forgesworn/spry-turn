@@ -4,7 +4,7 @@ use crate::{
     signalling::{ControlHandler, RelayControl, RelayOptions, SignallingRuntime},
 };
 use serde_json::{Value, json};
-use spry_access::{Authority, MAX_BODY, Refused, Result, hash};
+use spry_access::{Authority, MAX_BODY, Refusal, Refused, Result, hash};
 use spry_link::{
     control::{AcceptedRequest, ControlEndpoint, RelayPolicy},
     identity::{Event, Identity},
@@ -55,13 +55,19 @@ impl ServiceState {
             .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?
             .clone())
     }
-    pub(crate) fn api(&self, key: &str, path: &str, body: &Value, now: u64) -> Result<Value> {
+    pub(crate) fn api(
+        &self,
+        key: &str,
+        path: &str,
+        body: &Value,
+        now: u64,
+    ) -> std::result::Result<Value, Refusal> {
         if serde_json::to_vec(body)
             .map_err(|_| Refused(400, "Invalid request."))?
             .len()
             > MAX_BODY
         {
-            return Err(Refused(413, "Request too large."));
+            return Err(Refused(413, "Request too large.").into());
         }
         let mut authority = self
             .lock()
@@ -75,7 +81,7 @@ impl ServiceState {
         let private = self.private()?;
         if path == "/v1/owner/stats" {
             if !authority.config.owners.contains(key) {
-                return Err(Refused(403, "Node approval required."));
+                return Err(Refused(403, "Node approval required.").into());
             }
             let Some(private) = private else {
                 return Ok(json!({"available":false}));
@@ -102,7 +108,7 @@ impl ServiceState {
                 .as_str()
                 .ok_or(Refused(400, "Invalid request."))?;
             if !authority.pairing_authorises(pair, key) {
-                return Err(Refused(403, "Spry is no longer paired. Pair it again."));
+                return Err(Refused(403, "Spry is no longer paired. Pair it again.").into());
             }
             let scope = body["scope"]
                 .as_str()
@@ -111,7 +117,7 @@ impl ServiceState {
                 .as_str()
                 .ok_or(Refused(400, "Invalid request."))?;
             if !opaque(scope) || !opaque(device) {
-                return Err(Refused(400, "Invalid request."));
+                return Err(Refused(400, "Invalid request.").into());
             }
             let events: Vec<Event> = serde_json::from_value(body["peers"].clone())
                 .map_err(|_| Refused(400, "Invalid peer routes."))?;
@@ -194,9 +200,18 @@ impl ControlHandler for ServiceState {
     fn handle(&self, request: &AcceptedRequest, now: u64) -> (u16, Value) {
         match self.api(&request.key, &request.path, &request.body, now) {
             Ok(body) => (200, body),
-            Err(Refused(status, message)) => (status, json!({"error":message})),
+            Err(refusal) => refusal_body(refusal),
         }
     }
+}
+/// A refusal as a control reply: the unchanged `error` text, and `code` when
+/// the refusal has one.
+pub(crate) fn refusal_body(Refusal(status, message, code): Refusal) -> (u16, Value) {
+    let mut body = json!({"error":message});
+    if let Some(code) = code {
+        body["code"] = json!(code);
+    }
+    (status, body)
 }
 fn opaque(value: &str) -> bool {
     value.len() == 64

@@ -378,6 +378,7 @@ signed-request, body, rate and seal rules of the
 | Path | Signer | Notes |
 |---|---|---|
 | `/v1/grants` | The trusted pairing key | Answer adds `node`, the standard card; `endpoint` is the `spry:` endpoint |
+| `/v1/grants/remove` | The trusted pairing key | Drops the grant and its registered keys; `{"removed":true}`, also for a grant already gone |
 | `/v1/grants/devices` | The trusted pairing key | Registration and sealing, unchanged |
 | `/v1/grants/vouch` | A confirmed key on the grant | Unchanged |
 | `/v1/credentials` | A registered or vouched key | Answer carries exactly the two `turn:` URLs above and adds `node` |
@@ -388,11 +389,17 @@ them; paths outside the control allowlist are never opened at all. Because every
 nobody redeems a grant until the pairing key registers keys on it, the host
 app's own key included. A refused answer carries no card.
 
-To stop sharing a room, the host removes every registered key with
-`/v1/grants/devices`; the sealed grant then refuses every redemption, and
-issued credentials lapse within five minutes. `/v1/grants/remove` is not a
-`spry:` control path, so the grant itself stays until it expires 30 days
-after its last renewal.
+To stop sharing a room, the host removes the grant with `/v1/grants/remove`;
+the grant then refuses every redemption, and issued credentials lapse within
+five minutes. A node that predates this path answers 404 `{"error":"Not
+found."}` and keeps the grant until it expires 30 days after its last
+renewal. Against such a node the host can still remove every registered key
+with `/v1/grants/devices`, so the sealed grant refuses every redemption.
+
+Refusals over `spry:` carry the same `code` as over HTTP: see the
+[API reference](api.md#room-grant-paths) for `pairing-unknown`,
+`grant-other-pairing` and `grants-full`. The reply body round-trips for every
+status, so the code reaches the host.
 
 ## The `spry-standard-v1` node card
 
