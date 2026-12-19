@@ -4375,6 +4375,10 @@ this release, and it does not deploy a hosted relay.
   plain refusal, so `?` still works on `Refused` results. An embedder that
   matched `Refused(status, message)` on the answer matches
   `Refusal(status, message, code)`; the `spry-ffi` crate is unaffected.
+- Regenerate `THIRD_PARTY_LICENSES.txt` for the locked dependency versions
+  (`serde` 1.0.230, `serde_json` 1.0.157, `pin-project-lite` 0.2.19). The
+  0.5.2 archives listed the versions before their updates; the licences are
+  the same.
 
 ## 0.5.2 (18 December 2026)
 
