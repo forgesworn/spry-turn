@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.3 (19 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. A host paired over `spry:` can now
+end a room grant through the control channel, which the supervised relay
+answered 404 before, and three refusals carry a stable `code` beside their
+unchanged text. KithMoot needs the first so that stopping sharing a
+built-in call relay in a room takes effect. No qualification was run for
+this release, and it does not deploy a hosted relay.
 
 - Make `/v1/grants/remove` a `spry:` control path, in the standalone node
   and in supervised mode, so a host can end a room grant it holds over the
