@@ -222,17 +222,18 @@ missed 2,213 of 9,600 sends on the baseline and 1,719 on the candidate at
 
 ## Reproduce
 
-Use a checkout with baseline commit `836332bf714eb4a878fb89737cad0fb3943a50b0`
-available locally. The measurement harness uses POSIX process accounting
+Use the v0.5.4 checkout with its Git history. The baseline is
+`836332bf714eb4a878fb89737cad0fb3943a50b0`. The measured revision is
+`d5d5985ed83b928827dc274b406833098e92d484`, before the release version bump. The measurement harness uses POSIX process accounting
 on macOS or Linux, Python 3, Git, tar, OpenSSL and a native Rust toolchain.
 The relay itself has no new platform requirements.
 
 ```sh
-python3 -B scripts/portable-matrix.py --tls-check --output .local/final-tls
-python3 -B scripts/portable-matrix.py --stream-check --output .local/final-streams
-python3 -B scripts/portable-matrix.py --smaller --output .local/smaller
-python3 -B scripts/portable-matrix.py --low-rate --output .local/low-rate
-python3 -B scripts/portable-matrix.py --paced-check --output .local/paced-check
+python3 -B scripts/portable-matrix.py --recorded --tls-check --output .local/final-tls
+python3 -B scripts/portable-matrix.py --recorded --stream-check --output .local/final-streams
+python3 -B scripts/portable-matrix.py --recorded --smaller --output .local/smaller
+python3 -B scripts/portable-matrix.py --recorded --low-rate --output .local/low-rate
+python3 -B scripts/portable-matrix.py --recorded --paced-check --output .local/paced-check
 python3 -B scripts/compare-pair.py summary .local/paced-check/udp-32-*-final.json
 python3 -B scripts/compare-pair.py summary .local/final-tls/*-candidate.json
 python3 -B scripts/compare-pair.py summary .local/final-tls/*-parent.json
@@ -250,7 +251,8 @@ The [matrix runner](../scripts/portable-matrix.py) refuses to overwrite an
 existing output directory. The optional `--initial` flag applies a
 [small patch](evidence/portable-20261220/initial.patch) to the temporary
 release sources only and checks the result against the original source
-hash. Omit it to run any workload against the updated code. The runner prepares
+hash. Use `--recorded` for the final measured version. Omit both source
+flags to compare the working tree with the baseline. The runner prepares
 both source trees in temporary storage, reuses the checkout's Cargo target
 and builds both relays with locked release settings and TLS. An initial
 reproduction attempt stopped before measurement when Cargo reused one

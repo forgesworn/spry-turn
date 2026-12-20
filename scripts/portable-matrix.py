@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 BASE = "836332bf714eb4a878fb89737cad0fb3943a50b0"
+MEASURED = "d5d5985ed83b928827dc274b406833098e92d484"
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
 # Label, host, transport, allocations, payload bytes, window, round trips, rate.
@@ -56,14 +57,18 @@ def interleaved(label, profile, blocks, arm="candidate"):
             yield (f"{label}-{block}-{other}", *profile[1:])
 
 
-def prepare_parent(root):
-    # Use the same loopback fixture, omitting only the API new to this revision.
-    archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "Cargo.lock",
+def extract(root, revision):
+    archive = subprocess.check_output(["git", "archive", revision, "Cargo.toml", "Cargo.lock",
                                        "src", "crates", "examples"], cwd=ROOT)
     # Cargo's shared target can treat older source files in another checkout
     # of the same package version as fresh. Give each temporary source its
     # actual extraction time, without touching the developer's checkout.
     subprocess.run(["tar", "-xmf", "-"], input=archive, cwd=root, check=True)
+
+
+def prepare_parent(root):
+    # Use the same loopback fixture, omitting only the API new to this revision.
+    extract(root, BASE)
     host = (ROOT / "examples/profile_server.rs").read_text()
     start = host.index("    if policy.is_some() {\n        server.watch_policy_changes(")
     end = host.index("    }\n", start) + len("    }\n")
@@ -79,11 +84,15 @@ def source_id(root):
     return digest.hexdigest()
 
 
-def prepare_candidate(root, initial=False):
-    for name in ("Cargo.toml", "Cargo.lock"):
-        shutil.copyfile(ROOT / name, root / name)
-    for name in ("crates", "src", "examples"):
-        shutil.copytree(ROOT / name, root / name, copy_function=shutil.copyfile)
+def prepare_candidate(root, initial=False, recorded=False):
+    if initial or recorded:
+        # The version bump changes Cargo.toml and Cargo.lock in the source ID.
+        extract(root, MEASURED)
+    else:
+        for name in ("Cargo.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / name, root / name)
+        for name in ("crates", "src", "examples"):
+            shutil.copytree(ROOT / name, root / name, copy_function=shutil.copyfile)
     if initial:
         # Only the temporary release build changes. Keep the checkout intact.
         patch = ROOT / "docs/evidence/portable-20261220/initial.patch"
@@ -119,7 +128,10 @@ def main():
                       help="Run the smaller UDP and TCP workloads from the original matrix")
     mode.add_argument("--paced-check", action="store_true",
                       help="Interleave controls with the 32-client UDP and two-client TLS schedules")
-    parser.add_argument("--initial", action="store_true",
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--recorded", action="store_true",
+                        help="Use the measured revision before release versioning")
+    source.add_argument("--initial", action="store_true",
                         help="Reconstruct the initial measurements before the stream changes")
     args = parser.parse_args()
     output = args.output.resolve()
@@ -132,7 +144,7 @@ def main():
         prepare_parent(parent)
         build(parent, scratch / "parent")
         candidate.mkdir()
-        prepare_candidate(candidate, args.initial)
+        prepare_candidate(candidate, args.initial, args.recorded)
         build(candidate, scratch / "candidate", loader=True)
         identities = {"parent": source_id(parent), "candidate": source_id(candidate)}
         for host in ("plain", "policy"):

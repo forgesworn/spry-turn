@@ -4,7 +4,7 @@
 
 Needs: Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
-Version 0.5.3. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
+Version 0.5.4. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
 
@@ -360,7 +360,7 @@ cd spry-turn
 ```
 
 Source is the portable installation path. Cargo and npm publication are
-disabled. The public v0.5.3 GitHub prerelease carries both executables
+disabled. The public v0.5.4 GitHub prerelease carries both executables
 (`spry-turn` and `spry-node`) for macOS arm64, Windows x64 (unsigned) and
 Linux x64 and arm64, the Android library, the exact source,
 `release-manifest.json` and `SHA256SUMS`; see
@@ -368,7 +368,7 @@ Linux x64 and arm64, the Android library, the exact source,
 it in an empty directory:
 
 ```sh
-gh release download v0.5.3 --repo forgesworn/spry-turn
+gh release download v0.5.4 --repo forgesworn/spry-turn
 shasum -a 256 -c SHA256SUMS
 ```
 
@@ -377,9 +377,10 @@ attestation; check one with
 `gh attestation verify <file> --repo forgesworn/spry-turn`. Releases up to
 v0.4.2 have checksums only.
 
-[Download v0.5.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.3).
+[Download v0.5.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.4).
 WASM is a source build.
-The older [v0.5.2](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.2),
+The older [v0.5.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.3),
+[v0.5.2](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.2),
 [v0.5.1](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.1),
 [v0.5.0](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.0),
 [v0.4.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.5),
@@ -1010,7 +1011,7 @@ Canonical source: [docs/api.md](https://github.com/forgesworn/spry-turn/blob/mai
 
 # Rust and WASM API reference
 
-Version 0.5.3. Source is authoritative; there is no published crates.io,
+Version 0.5.4. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -3535,17 +3536,18 @@ missed 2,213 of 9,600 sends on the baseline and 1,719 on the candidate at
 
 ## Reproduce
 
-Use a checkout with baseline commit `836332bf714eb4a878fb89737cad0fb3943a50b0`
-available locally. The measurement harness uses POSIX process accounting
+Use the v0.5.4 checkout with its Git history. The baseline is
+`836332bf714eb4a878fb89737cad0fb3943a50b0`. The measured revision is
+`d5d5985ed83b928827dc274b406833098e92d484`, before the release version bump. The measurement harness uses POSIX process accounting
 on macOS or Linux, Python 3, Git, tar, OpenSSL and a native Rust toolchain.
 The relay itself has no new platform requirements.
 
 ```sh
-python3 -B scripts/portable-matrix.py --tls-check --output .local/final-tls
-python3 -B scripts/portable-matrix.py --stream-check --output .local/final-streams
-python3 -B scripts/portable-matrix.py --smaller --output .local/smaller
-python3 -B scripts/portable-matrix.py --low-rate --output .local/low-rate
-python3 -B scripts/portable-matrix.py --paced-check --output .local/paced-check
+python3 -B scripts/portable-matrix.py --recorded --tls-check --output .local/final-tls
+python3 -B scripts/portable-matrix.py --recorded --stream-check --output .local/final-streams
+python3 -B scripts/portable-matrix.py --recorded --smaller --output .local/smaller
+python3 -B scripts/portable-matrix.py --recorded --low-rate --output .local/low-rate
+python3 -B scripts/portable-matrix.py --recorded --paced-check --output .local/paced-check
 python3 -B scripts/compare-pair.py summary .local/paced-check/udp-32-*-final.json
 python3 -B scripts/compare-pair.py summary .local/final-tls/*-candidate.json
 python3 -B scripts/compare-pair.py summary .local/final-tls/*-parent.json
@@ -3563,7 +3565,8 @@ The [matrix runner](https://github.com/forgesworn/spry-turn/blob/main/scripts/po
 existing output directory. The optional `--initial` flag applies a
 [small patch](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/initial.patch) to the temporary
 release sources only and checks the result against the original source
-hash. Omit it to run any workload against the updated code. The runner prepares
+hash. Use `--recorded` for the final measured version. Omit both source
+flags to compare the working tree with the baseline. The runner prepares
 both source trees in temporary storage, reuses the checkout's Cargo target
 and builds both relays with locked release settings and TLS. An initial
 reproduction attempt stopped before measurement when Cargo reused one
@@ -4753,7 +4756,13 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
 
 # Changelog
 
-## Unreleased
+## 0.5.4 (20 December 2026)
+
+This MIT prerelease improves forwarding with live access checks and ends
+supervised access when a host removes a device or room grant. See the
+[portable relay comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md) for the measured
+loopback gains, memory costs and unresolved variation in paced TLS traffic.
+The release uses the existing native, Android and standalone image channels.
 
 - Supervised relays withdraw live room and device logins on removal.
   A full restart requires new credentials. Existing grants survive.
@@ -5588,6 +5597,28 @@ The local note includes partial primary-source checks dated 23 October
 investigatory powers; those additions may precede the linked public copy.
 `[P]` means primary text read in that note, not a settled application.
 `[U]` means an unresolved interpretation or application to this design.
+
+## Release scope on 20 December 2026
+
+This software review covers [the measured implementation](https://github.com/forgesworn/spry-turn/tree/d5d5985ed83b928827dc274b406833098e92d484)
+for v0.5.4. The original source manifest and line references below describe
+the October relay core. The distribution now also includes the standalone
+node, Android libraries and a standalone container image. The release and
+image workflows publish builds without deploying a running relay.
+
+The [node](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md) stores pairings and room grants for access to
+the operator's relay. In [supervised mode](https://github.com/forgesworn/spry-turn/blob/main/docs/supervised-mode.md) and the
+keeper profile, it also holds a bounded in-memory mapping from issued logins
+to grants and device keys for expiry and revocation. The packet loop checks
+a username. The host application still controls admission to its conversations.
+The optional extra [status counters](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#private-node-observation)
+require a signed keeper request and contain aggregate counts.
+
+[Public mode](https://github.com/forgesworn/spry-turn/blob/main/docs/public-mode.md) requires explicit operator configuration.
+The standard node publishes discovery adverts only to destinations chosen
+by that operator. This release adds no default operator, directory or
+credential service. The [loopback evidence](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md)
+does not assess a live deployment or change the legal analysis below.
 
 ## Position today and intended operation
 

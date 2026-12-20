@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.5.4 (20 December 2026)
+
+This MIT prerelease improves forwarding with live access checks and ends
+supervised access when a host removes a device or room grant. See the
+[portable relay comparison](docs/portable-performance.md) for the measured
+loopback gains, memory costs and unresolved variation in paced TLS traffic.
+The release uses the existing native, Android and standalone image channels.
 
 - Supervised relays withdraw live room and device logins on removal.
   A full restart requires new credentials. Existing grants survive.
