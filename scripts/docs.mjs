@@ -33,6 +33,7 @@ const documents = [
   ['Operate and support', 'SUPPORT.md', 'Support and donations', 'Bug reports and established ForgeSworn funding destinations.'],
   ['Evidence and status', 'docs/benchmarks.md', 'Native M4 benchmarks', 'Matched ARM64 coturn comparison, raw evidence and resource trade-offs.'],
   ['Evidence and status', 'docs/qualification-0.2.1.md', 'Current standalone qualification', 'Bounded-port UDP/TCP/TLS measurements, controlled tuning, latency and resource limits.'],
+  ['Evidence and status', 'docs/portable-performance.md', 'Portable relay comparison', 'Live access, stream memory, socket throughput and round-trip variation against 0.5.3, with same-build controls.'],
   ['Evidence and status', 'docs/kithmoot-acceptance.md', 'KithMoot acceptance', 'Actual web application with operator credentials, generated media and explicit physical-phone gates.'],
   ['Evidence and status', 'docs/performance-experiments.md', 'Performance experiments', 'Separate Linux batching, process scaling and profile-guided experiments; no implied runtime integration.'],
   ['Evidence and status', 'docs/verification.md', 'Verification', 'Actual local/CI evidence and explicitly unqualified gates.'],

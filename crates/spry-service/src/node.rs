@@ -36,8 +36,17 @@ impl ServiceState {
         Self {
             authority: Mutex::new(authority),
             private: RwLock::new(None),
-            node_policy: Some(Arc::new(crate::node_profile::Policy::new(pairing))),
+            node_policy: Some(Arc::new(crate::node_profile::Policy::new(Some(pairing)))),
             proxies: crate::proxy::ProxyPolicy::Loopback,
+        }
+    }
+    pub(crate) fn supervised(
+        authority: Authority,
+        policy: Arc<crate::node_profile::Policy>,
+    ) -> Self {
+        Self {
+            node_policy: Some(policy),
+            ..Self::new(authority)
         }
     }
     /// Serve behind the given proxies instead of the loopback default.
@@ -152,7 +161,12 @@ impl ServiceState {
             None
         };
         let mut request_body = body.clone();
-        if self.node_policy.is_some() && path == "/v1/grants/devices" {
+        if self
+            .node_policy
+            .as_ref()
+            .is_some_and(|policy| policy.keeper())
+            && path == "/v1/grants/devices"
+        {
             if let Some(body) = request_body.as_object_mut() {
                 body.remove("expiration");
             }

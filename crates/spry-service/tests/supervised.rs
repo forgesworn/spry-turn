@@ -488,7 +488,8 @@ async fn a_supervised_node_answers_room_grants_over_control_and_dies_with_its_su
 
     // The embedded relay accepts those credentials and advertises the
     // supervisor's public address and mapped port, not the local bind.
-    let relayed = allocate(listen, &issued).unwrap();
+    let active = open_allocation(listen, &issued).unwrap();
+    let relayed = active.relayed;
     assert_eq!(relayed.ip().to_string(), PUBLIC_IP);
     assert!([51002, 51003].contains(&relayed.port()), "{relayed}");
     // A wrong password is refused by the same relay.
@@ -498,6 +499,71 @@ async fn a_supervised_node_answers_room_grants_over_control_and_dies_with_its_su
         forged["username"].as_str().unwrap()
     ));
     assert_eq!(allocate(listen, &forged), Err(401));
+
+    // The same device also has a live allocation in an unrelated room.
+    let (status, other) = ask(
+        &mut socket,
+        &host,
+        &target,
+        "/v1/grants",
+        json!({"pairing":pairing,"scope":spry_access::hash("second-room")}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let other = &other["token"];
+    let (status, _) = ask(
+        &mut socket,
+        &host,
+        &target,
+        "/v1/grants/devices",
+        json!({"v":1,"pairing":pairing,"grant":other,"add":[guest.public_key()],"revision":1}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, second_login) = ask(
+        &mut socket,
+        &guest,
+        &target,
+        "/v1/credentials",
+        json!({"grant":other}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let survivor = open_allocation(listen, &second_login).unwrap();
+    let local = |allocation: &Open| {
+        std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            if allocation.relayed.port() == 51002 {
+                first
+            } else {
+                second
+            },
+        ))
+    };
+    active.permit(local(&survivor));
+    survivor.permit(local(&active));
+    active.send(local(&survivor), b"before");
+    assert_eq!(data_indications(&survivor.socket), 1);
+
+    let (status, _) = ask(
+        &mut socket,
+        &host,
+        &target,
+        "/v1/grants/remove",
+        json!({"pairing":pairing,"grant":token}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    active.send(local(&survivor), b"after");
+    assert_eq!(data_indications(&survivor.socket), 0);
+    assert_eq!(allocate(listen, &issued), Err(401));
+    // Both ports were busy. The revoked port is available and the surviving
+    // allocation can still forward over its original socket and permission.
+    let replacement = open_allocation(listen, &second_login).unwrap();
+    assert_eq!(replacement.relayed, active.relayed);
+    replacement.permit(local(&survivor));
+    survivor.send(local(&replacement), b"still live");
+    assert_eq!(data_indications(&replacement.socket), 1);
 
     // The TCP port is the TURN listener, not an HTTP service.
     let mut probe = TcpStream::connect(("127.0.0.1", listen)).unwrap();

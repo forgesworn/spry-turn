@@ -389,9 +389,23 @@ them; paths outside the control allowlist are never opened at all. Because every
 nobody redeems a grant until the pairing key registers keys on it, the host
 app's own key included. A refused answer carries no card.
 
-To stop sharing a room, the host removes the grant with `/v1/grants/remove`;
-the grant then refuses every redemption, and issued credentials lapse within
-five minutes. A node that predates this path answers 404 `{"error":"Not
+To stop sharing a room, the host removes the grant with `/v1/grants/remove`.
+The relay withdraws all issued logins for that grant before acknowledging
+the removal. Removing a key with `/v1/grants/devices` withdraws only that
+device's logins in the room. Adding it back requires a fresh login. Other
+rooms continue. The relay checks both forwarding directions and authenticated
+requests against this live state. It cannot recall data already sent.
+Idle allocations are reclaimed on the next change scan, with a 50 ms
+fallback while the host keeps polling.
+
+Each login lasts at most five minutes and ends by the device lease deadline.
+The in-memory list holds up to 16,384 issued logins. At capacity the node
+refuses new logins with 429 after reclaiming expired entries. A full restart
+keeps the saved grants and registered keys but requires new logins. A
+port-mapping restart in the same process keeps the list.
+
+Version 0.5.3 stops new redemptions but existing logins can last up to
+five minutes. A node that predates the removal path answers 404 `{"error":"Not
 found."}` and keeps the grant until it expires 30 days after its last
 renewal. Against such a node the host can still remove every registered key
 with `/v1/grants/devices`, so the sealed grant refuses every redemption.

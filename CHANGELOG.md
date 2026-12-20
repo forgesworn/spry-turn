@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.4 (20 December 2026)
+
+This MIT prerelease improves forwarding with live access checks and ends
+supervised access when a host removes a device or room grant. See the
+[portable relay comparison](docs/portable-performance.md) for the measured
+loopback gains, memory costs and unresolved variation in paced TLS traffic.
+The release uses the existing native, Android and standalone image channels.
+
+- Supervised relays withdraw live room and device logins on removal.
+  A full restart requires new credentials. Existing grants survive.
+- Keeper and supervised hosts share one bounded login table and signal
+  changes to the relay. The relay still checks live access on every payload.
+- Allocate stream buffers on demand, read allocation counts in constant
+  time and limit work per busy socket so other clients and timers progress.
+- Keep TLS state out of plain TCP entries. Send replies straight to rustls
+  when possible and queue any remaining plaintext in order.
+- Allow a signed keeper status request to opt into version 2 metrics for
+  verified and unverified request refusals. Public status is unchanged.
+
 ## 0.5.3 (19 December 2026)
 
 Public MIT prerelease through the existing native executable, Android

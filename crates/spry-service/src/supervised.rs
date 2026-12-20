@@ -10,6 +10,7 @@
 //! is supplied explicitly: nothing is discovered or guessed.
 use crate::{
     node::{ServiceState, refusal_body, relay_options},
+    node_profile::Policy,
     now,
     public::SetupError,
     public_v4,
@@ -736,13 +737,18 @@ fn status_line((allocations, bytes_relayed, last): (u64, u64, Option<u64>)) -> V
 
 /// The TURN relay, in this process, so one stdin guard ends both.
 struct EmbeddedRelay {
+    policy: Arc<Policy>,
     stop: Arc<AtomicBool>,
     counts: Arc<Counts>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl EmbeddedRelay {
-    fn start(config: turn::Config, carried: (u64, Option<u64>)) -> io::Result<Self> {
-        let mut server = Server::bind(config)?;
+    fn start(
+        config: turn::Config,
+        carried: (u64, Option<u64>),
+        policy: Arc<Policy>,
+    ) -> io::Result<Self> {
+        let mut server = policy.bind(config)?;
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
         let counts = Arc::new(Counts {
@@ -762,6 +768,7 @@ impl EmbeddedRelay {
                 }
             })?;
         Ok(Self {
+            policy,
             stop,
             counts,
             thread: Some(thread),
@@ -791,7 +798,7 @@ impl EmbeddedRelay {
         // The old sockets close with the thread; a TCP listener may need a
         // moment to be free again.
         for _ in 0..10 {
-            match Self::start(config.clone(), (bytes, last)) {
+            match Self::start(config.clone(), (bytes, last), self.policy.clone()) {
                 Ok(relay) => {
                     *self = relay;
                     return Ok(());
@@ -1074,11 +1081,12 @@ pub(crate) async fn run(
         }
     }
     // Bind before touching state, so a port in use changes nothing on disk.
-    let mut relay =
-        EmbeddedRelay::start(settings.relay_config(), (0, None)).map_err(|_| RELAY_START)?;
+    let policy = Arc::new(Policy::new(None));
+    let mut relay = EmbeddedRelay::start(settings.relay_config(), (0, None), policy.clone())
+        .map_err(|_| RELAY_START)?;
     let (mut authority, pairing) = authority(&settings, &uri, now())?;
     authority.config.ready = true;
-    let state = Arc::new(ServiceState::new(authority));
+    let state = Arc::new(ServiceState::supervised(authority, policy));
     let runtime = SignallingRuntime::start(
         identity.clone(),
         Arc::new(Handler::new(state.clone(), identity)),

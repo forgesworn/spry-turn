@@ -14,6 +14,28 @@ investigatory powers; those additions may precede the linked public copy.
 `[P]` means primary text read in that note, not a settled application.
 `[U]` means an unresolved interpretation or application to this design.
 
+## Release scope on 20 December 2026
+
+This software review covers [the measured implementation](https://github.com/forgesworn/spry-turn/tree/d5d5985ed83b928827dc274b406833098e92d484)
+for v0.5.4. The original source manifest and line references below describe
+the October relay core. The distribution now also includes the standalone
+node, Android libraries and a standalone container image. The release and
+image workflows publish builds without deploying a running relay.
+
+The [node](../standalone.md) stores pairings and room grants for access to
+the operator's relay. In [supervised mode](../supervised-mode.md) and the
+keeper profile, it also holds a bounded in-memory mapping from issued logins
+to grants and device keys for expiry and revocation. The packet loop checks
+a username. The host application still controls admission to its conversations.
+The optional extra [status counters](../api.md#private-node-observation)
+require a signed keeper request and contain aggregate counts.
+
+[Public mode](../public-mode.md) requires explicit operator configuration.
+The standard node publishes discovery adverts only to destinations chosen
+by that operator. This release adds no default operator, directory or
+credential service. The [loopback evidence](../portable-performance.md)
+does not assess a live deployment or change the legal analysis below.
+
 ## Position today and intended operation
 
 The owner has chosen software publication without a maintainer-operated

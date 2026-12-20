@@ -776,7 +776,8 @@ fn a_restarted_relay_binds_the_same_ports_again_and_keeps_its_counts() {
     list.push(("--listen-port", port.to_string()));
     let settings = Settings::parse(&flatten(&list), &fixture_environment()).unwrap();
     let config = settings.relay_config();
-    let mut relay = EmbeddedRelay::start(config.clone(), (500, Some(77))).unwrap();
+    let mut relay =
+        EmbeddedRelay::start(config.clone(), (500, Some(77)), Arc::new(Policy::new(None))).unwrap();
     thread::sleep(Duration::from_millis(250));
     assert_eq!(relay.counts(), (0, 500, Some(77)));
     relay.restart(&config).unwrap();
@@ -818,7 +819,13 @@ fn handler(scratch: &Scratch) -> (Handler, Settings, String) {
     authority.config.ready = true;
     let identity = Arc::new(Identity::derive(&settings.secret).unwrap());
     (
-        Handler::new(Arc::new(ServiceState::new(authority)), identity),
+        Handler::new(
+            Arc::new(ServiceState::supervised(
+                authority,
+                Arc::new(Policy::new(None)),
+            )),
+            identity,
+        ),
         settings,
         pairing,
     )

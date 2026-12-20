@@ -4,7 +4,7 @@
 
 Needs: Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
-Version 0.5.3. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
+Version 0.5.4. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
 
@@ -47,6 +47,7 @@ These files provide navigation and source context for readers and tools. They do
 
 - [Native M4 benchmarks](https://github.com/forgesworn/spry-turn/blob/main/docs/benchmarks.md): Matched ARM64 coturn comparison, raw evidence and resource trade-offs.
 - [Current standalone qualification](https://github.com/forgesworn/spry-turn/blob/main/docs/qualification-0.2.1.md): Bounded-port UDP/TCP/TLS measurements, controlled tuning, latency and resource limits.
+- [Portable relay comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md): Live access, stream memory, socket throughput and round-trip variation against 0.5.3, with same-build controls.
 - [KithMoot acceptance](https://github.com/forgesworn/spry-turn/blob/main/docs/kithmoot-acceptance.md): Actual web application with operator credentials, generated media and explicit physical-phone gates.
 - [Performance experiments](https://github.com/forgesworn/spry-turn/blob/main/docs/performance-experiments.md): Separate Linux batching, process scaling and profile-guided experiments; no implied runtime integration.
 - [Verification](https://github.com/forgesworn/spry-turn/blob/main/docs/verification.md): Actual local/CI evidence and explicitly unqualified gates.

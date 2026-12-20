@@ -11,6 +11,7 @@ use mio::{
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashSet,
     io::{self, Read, Write},
@@ -32,6 +33,8 @@ pub type CredentialAuthorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 // Control traffic retains the full queue cap and its existing close policy.
 const STREAM_CONTROL_RESERVE: usize = 1024;
 const MAX_PEERS: usize = 32;
+// Charge attempts, including rejected packets and interrupted system calls.
+const SOCKET_ATTEMPTS_PER_TURN: usize = 32;
 const STREAM_READS_PER_TURN: usize = 16;
 const STREAM_BYTES_PER_TURN: usize = MAX_QUEUE;
 const STREAM_FRAMES_PER_TURN: usize = 64;
@@ -228,6 +231,7 @@ pub struct RelayMetrics {
 
 #[derive(Default)]
 struct TransportCounters {
+    udp_allocations: usize,
     udp_bytes: u64,
     stream_bytes: u64,
     stream_errors: u64,
@@ -362,7 +366,8 @@ struct Connection {
     last_active: Instant,
     created: Instant,
     #[cfg(feature = "tls")]
-    tls: Option<rustls::ServerConnection>,
+    // Plain TCP entries and empty map slots only need the pointer.
+    tls: Option<Box<rustls::ServerConnection>>,
 }
 
 impl Connection {
@@ -394,6 +399,25 @@ impl Connection {
             self.output.drain(..self.written);
             self.written = 0;
         }
+        // When there is no older plaintext, let rustls accept this frame
+        // directly. Keep any unaccepted suffix for the normal flush path.
+        #[cfg(feature = "tls")]
+        let bytes = if let Some(tls) = self.tls.as_mut().filter(|_| self.output.is_empty()) {
+            match tls.writer().write(bytes) {
+                Ok(n) => &bytes[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    bytes
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            bytes
+        };
         self.output.extend_from_slice(bytes);
         self.last_active = Instant::now();
         Ok(())
@@ -559,6 +583,7 @@ pub struct Server {
     // Empty storage lent to one plain TCP peer receive dispatch at a time.
     tcp_return_output: Vec<u8>,
     pending_streams: VecDeque<Token>,
+    pending_io: HashSet<Token>,
     next_token: usize,
     nonces: auth::Nonces,
     /// Budget for address-verified sources; see `admit_request`.
@@ -573,6 +598,7 @@ pub struct Server {
     epoch: Instant,
     sweep_at: Instant,
     policy_at: Instant,
+    policy_changed: Option<Arc<AtomicBool>>,
     input: Vec<u8>,
     stats: Stats,
     transport: TransportCounters,
@@ -745,28 +771,29 @@ impl Server {
     }
 
     #[cfg(feature = "connected-udp")]
-    fn receive_client_socket(&mut self, token: Token, input: &mut [u8]) {
+    fn receive_client_socket(&mut self, token: Token, input: &mut [u8]) -> bool {
         let Some(client) = self.relays.get(&token).copied() else {
-            return;
+            return false;
         };
         let Client::Datagram(peer) = client else {
-            return;
+            return false;
         };
-        loop {
+        for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let Some(socket) = self
                 .allocations
                 .get_mut(&client)
                 .and_then(|a| a.client_socket.as_mut())
             else {
-                return;
+                return false;
             };
             let n = match socket.recv(input) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return,
+                Err(_) => return false,
             };
             self.receive(client, peer, &input[..n]);
         }
+        true
     }
 
     pub fn bind(config: Config) -> io::Result<Self> {
@@ -903,6 +930,7 @@ impl Server {
             connections: HashMap::new(),
             tcp_return_output: Vec::new(),
             pending_streams: VecDeque::new(),
+            pending_io: HashSet::new(),
             next_token: 3,
             nonces: auth::Nonces::new()
                 .map_err(|_| io::Error::other("OS randomness unavailable"))?,
@@ -926,6 +954,7 @@ impl Server {
             epoch: now,
             sweep_at: now + SWEEP_INTERVAL,
             policy_at: now,
+            policy_changed: None,
             input: vec![0; MAX_PACKET + HEADROOM],
             stats: Stats::default(),
             transport: TransportCounters::default(),
@@ -944,11 +973,7 @@ impl Server {
         self.allocations.len()
     }
     pub fn relay_metrics(&self) -> RelayMetrics {
-        let udp_allocations = self
-            .allocations
-            .keys()
-            .filter(|client| matches!(client, Client::Datagram(_)))
-            .count();
+        let udp_allocations = self.transport.udp_allocations;
         RelayMetrics {
             udp_allocations,
             stream_allocations: self.allocations.len() - udp_allocations,
@@ -1069,15 +1094,36 @@ impl Server {
         }
     }
 
+    /// Opt a single relay into change-driven reclamation of idle logins.
+    /// The host sets its dedicated flag with Release ordering after changing
+    /// live access. A deadline still catches expiry and missed notifications.
+    /// Payload and control checks always consult the live authoriser directly.
+    /// Without a flag, arbitrary embedding callbacks are checked every poll.
+    pub fn watch_policy_changes(&mut self, changed: Arc<AtomicBool>) {
+        self.policy_changed = Some(changed);
+        self.policy_at = Instant::now();
+    }
+
+    fn check_policy(&mut self, now: Instant) {
+        if self.policy_changed.as_ref().is_none_or(|flag| {
+            // A read is enough for the common unchanged case. Clear before
+            // scanning so a concurrent update will trigger another pass.
+            flag.load(Ordering::Acquire) && flag.swap(false, Ordering::AcqRel)
+        }) || now >= self.policy_at
+        {
+            self.revoke_unauthorised();
+        }
+    }
+
     pub fn poll_once(&mut self, timeout: Duration) -> io::Result<()> {
-        self.revoke_unauthorised();
         let timeout = if self.config.credential_authorizer.is_some() {
-            timeout.min(Duration::from_millis(50))
+            self.check_policy(Instant::now());
+            timeout.min(self.policy_at.saturating_duration_since(Instant::now()))
         } else {
             timeout
         };
         let mut events = std::mem::replace(&mut self.events, Events::with_capacity(0));
-        let wait = if self.pending_streams.is_empty() {
+        let wait = if self.pending_streams.is_empty() && self.pending_io.is_empty() {
             timeout.min(self.sweep_at.saturating_duration_since(Instant::now()))
         } else {
             Duration::ZERO
@@ -1090,27 +1136,26 @@ impl Server {
                 Err(e)
             };
         }
+        // A policy update can arrive while the poll is blocked. Reclaim
+        // revoked streams before servicing their writable events.
+        if self.policy_changed.is_some() {
+            self.check_policy(Instant::now());
+        }
         let mut input = std::mem::take(&mut self.input);
+        // Mio need not send a second edge after a partial drain. Resume a
+        // yielded socket once, even when the poll did not mention it again.
+        // Stale generation-tagged tokens disappear on their next dispatch.
+        if !self.pending_io.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_io);
+            pending.retain(|&token| self.dispatch_io(token, &mut input));
+            self.pending_io = pending;
+        }
         for event in &events {
             let token = event.token();
-            if token == UDP {
-                loop {
-                    match self.listener.recv_from(&mut input) {
-                        Ok((n, peer)) => self.receive(Client::Datagram(peer), peer, &input[..n]),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            } else if token == TCP || token == TLS {
-                self.accept(token);
-            } else if self.is_relay(token) {
-                self.receive_peer(token, &mut input);
-            } else if cfg!(feature = "connected-udp") && token.0 & 3 == 2 {
-                #[cfg(feature = "connected-udp")]
-                self.receive_client_socket(token, &mut input);
-            } else {
-                self.queue_stream(token);
+            if (self.pending_io.is_empty() || !self.pending_io.contains(&token))
+                && self.dispatch_io(token, &mut input)
+            {
+                self.pending_io.insert(token);
             }
         }
         // A yielded stream waits until the next poll, so each ready client and
@@ -1131,6 +1176,32 @@ impl Server {
             self.sweep();
         }
         Ok(())
+    }
+
+    /// True means the socket used its turn before reaching WouldBlock.
+    fn dispatch_io(&mut self, token: Token, input: &mut [u8]) -> bool {
+        if token == UDP {
+            for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+                match self.listener.recv_from(input) {
+                    Ok((n, peer)) => self.receive(Client::Datagram(peer), peer, &input[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            return true;
+        }
+        if token == TCP || token == TLS {
+            return self.accept(token);
+        }
+        if self.is_relay(token) {
+            return self.receive_peer(token, input);
+        }
+        #[cfg(feature = "connected-udp")]
+        if token.0 & 3 == 2 {
+            return self.receive_client_socket(token, input);
+        }
+        self.queue_stream(token);
+        false
     }
 
     fn send_client(&mut self, client: Client, bytes: &[u8]) {
@@ -1218,9 +1289,8 @@ impl Server {
                     self.stats.dropped_packets += 1;
                     return false;
                 }
-                // Singleton returns normally fit the connection's existing
-                // buffer. Only borrow for a large first frame that would
-                // otherwise leave growth retained on an idle connection.
+                // A singleton larger than the connection's current buffer
+                // can use shared storage without retaining the growth.
                 let lent_output = relay_payload
                     && reuse_large_empty_output
                     && bytes.len() > conn.output.capacity()
@@ -1303,27 +1373,27 @@ impl Server {
             >= cap
     }
 
-    fn accept(&mut self, listener: Token) {
-        loop {
+    fn accept(&mut self, listener: Token) -> bool {
+        for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let accepted = if listener == TCP {
                 self.tcp.accept()
             } else {
                 #[cfg(feature = "tls")]
                 {
                     let Some(tls) = &self.tls_listener else {
-                        return;
+                        return false;
                     };
                     tls.accept()
                 }
                 #[cfg(not(feature = "tls"))]
                 {
-                    return;
+                    return false;
                 }
             };
             let (mut socket, peer) = match accepted {
                 Ok(value) => value,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => return false,
             };
             if self.connections.len() >= self.config.max_connections {
                 self.transport.refused_streams = self.transport.refused_streams.saturating_add(1);
@@ -1353,7 +1423,7 @@ impl Server {
                 match rustls::ServerConnection::new(config.clone()) {
                     Ok(mut conn) => {
                         conn.set_buffer_limit(Some(MAX_QUEUE));
-                        Some(conn)
+                        Some(Box::new(conn))
                     }
                     Err(_) => {
                         self.transport.stream_errors =
@@ -1369,9 +1439,11 @@ impl Server {
                 Connection {
                     socket,
                     peer,
-                    input: Vec::with_capacity(4096),
+                    // Idle clients need no application buffers. Grow on
+                    // demand, retaining the same per-stream queue limits.
+                    input: Vec::new(),
                     input_offset: 0,
-                    output: Vec::with_capacity(4096),
+                    output: Vec::new(),
                     written: 0,
                     writable_interest: false,
                     queued: false,
@@ -1382,6 +1454,7 @@ impl Server {
                 },
             );
         }
+        true
     }
 
     fn queue_stream(&mut self, token: Token) {
@@ -1480,8 +1553,19 @@ impl Server {
         self.remove_allocation(Client::Stream(token));
     }
 
+    fn insert_allocation(&mut self, client: Client, allocation: Allocation) {
+        let old = self.allocations.insert(client, allocation);
+        debug_assert!(old.is_none());
+        if matches!(client, Client::Datagram(_)) {
+            self.transport.udp_allocations += 1;
+        }
+    }
+
     fn remove_allocation(&mut self, client: Client) {
         if let Some(mut allocation) = self.allocations.remove(&client) {
+            if matches!(client, Client::Datagram(_)) {
+                self.transport.udp_allocations -= 1;
+            }
             #[cfg(feature = "connected-udp")]
             if let Some(socket) = &mut allocation.client_socket {
                 let _ = self.poll.registry().deregister(socket);
@@ -1969,7 +2053,7 @@ impl Server {
         );
         #[cfg(feature = "connected-udp")]
         let client_socket = self.connected_client(client, token);
-        self.allocations.insert(
+        self.insert_allocation(
             client,
             Allocation {
                 socket,
@@ -2510,18 +2594,19 @@ impl Server {
         true
     }
 
-    fn receive_peer(&mut self, token: Token, input: &mut [u8]) {
+    fn receive_peer(&mut self, token: Token, input: &mut [u8]) -> bool {
         let Some(client) = self.relays.get(&token).copied() else {
-            return;
+            return false;
         };
         let mut dispatch = PeerReturnDispatch::new();
-        self.receive_peer_packets(client, input, &mut dispatch);
+        let yielded = self.receive_peer_packets(client, input, &mut dispatch);
         // Includes WouldBlock, expiry/revocation and errors. No pending batch
         // relies on another readiness edge, timer, or datagram to be flushed.
         self.flush_peer_batch(client, &mut dispatch.batch);
         if dispatch.lent_output {
             self.swap_empty_peer_output(client);
         }
+        yielded
     }
 
     fn send_peer_return(
@@ -2557,8 +2642,8 @@ impl Server {
         client: Client,
         input: &mut [u8],
         dispatch: &mut PeerReturnDispatch,
-    ) {
-        loop {
+    ) -> bool {
+        for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let now = Instant::now();
             let Some(a) = self.allocations.get_mut(&client).filter(|a| {
                 a.expires > now
@@ -2568,7 +2653,7 @@ impl Server {
                         .as_ref()
                         .is_none_or(|allow| allow(&a.username))
             }) else {
-                return;
+                return false;
             };
             // Receive directly after room for the largest TURN header. Return
             // packets prepend their framing without copying the media payload.
@@ -2578,7 +2663,7 @@ impl Server {
                     self.flush_peer_batch(client, &mut dispatch.batch);
                     continue;
                 }
-                Err(_) => return,
+                Err(_) => return false,
             };
             let peer = Self::own_public_source(
                 &self.config,
@@ -2648,5 +2733,6 @@ impl Server {
                 }
             }
         }
+        true
     }
 }

@@ -1,6 +1,5 @@
-//! Strict standard profile for a keeper-controlled node. The HTTP authority
-//! and packet loop share a live username allowlist; no polling file or room
-//! key crosses into the packet relay.
+//! Live access for keeper-controlled and supervised nodes. Only the issued
+//! username crosses into the packet relay. Room and device state stays here.
 use crate::node::ServiceState;
 use serde_json::{Value, json};
 use spry_access::{Authority, Refused, Result};
@@ -18,14 +17,14 @@ use std::{
 const MAX_ISSUED: usize = 16_384;
 pub(crate) const LEASE_SECONDS: u64 = 15;
 struct Issued {
-    token: String,
-    device: String,
+    scope: (String, String),
     expires: u64,
 }
 #[derive(Default)]
 struct View {
     lease: Option<Instant>,
-    users: HashMap<String, u64>,
+    prune_at: u64,
+    users: HashMap<String, Issued>,
     limits: HashMap<(String, String), u64>,
 }
 
@@ -37,17 +36,26 @@ struct MetricsSnapshot {
 }
 
 pub(crate) struct Policy {
-    pairing: String,
+    // Only the keeper profile requires a signed desk lease and deadlines.
+    pairing: Option<String>,
     view: Arc<RwLock<View>>,
-    issued: Mutex<HashMap<String, Issued>>,
-    healthy: Arc<AtomicBool>,
+    changed: Arc<AtomicBool>,
     pub allocations: AtomicU64,
     pub forwarded_bytes: AtomicU64,
     metrics: Mutex<Option<MetricsSnapshot>>,
 }
 
 impl Policy {
+    pub fn keeper(&self) -> bool {
+        self.pairing.is_some()
+    }
+
     pub fn deadline(&self, key: &str, body: &Value, now: u64) -> Result<u64> {
+        if !self.keeper() {
+            // No extra desk deadline. Live issuance still uses a fresh login
+            // so re-registering a device cannot revive its previous logins.
+            return Ok(u64::MAX);
+        }
         let token = body["grant"]
             .as_str()
             .ok_or(Refused(403, "Call access has expired."))?;
@@ -60,12 +68,11 @@ impl Policy {
             .filter(|end| *end > now)
             .ok_or(Refused(403, "Call access has expired."))
     }
-    pub fn new(pairing: String) -> Self {
+    pub fn new(pairing: Option<String>) -> Self {
         Self {
             pairing,
             view: Arc::new(RwLock::new(View::default())),
-            issued: Mutex::new(HashMap::new()),
-            healthy: Arc::new(AtomicBool::new(true)),
+            changed: Arc::new(AtomicBool::new(false)),
             allocations: AtomicU64::new(0),
             forwarded_bytes: AtomicU64::new(0),
             metrics: Mutex::new(None),
@@ -81,7 +88,7 @@ impl Policy {
             "allocations":self.allocations.load(Ordering::Relaxed),
             "forwardedBytes":self.forwarded_bytes.load(Ordering::Relaxed)})
     }
-    fn private_status(&self, ready: bool) -> Result<Value> {
+    fn private_status(&self, ready: bool, extended: bool) -> Result<Value> {
         let metrics = self
             .metrics
             .lock()
@@ -89,7 +96,7 @@ impl Policy {
         let mut answer = self.status(ready);
         answer["metrics"] = metrics.as_ref().map_or(Value::Null, |snapshot| {
             let value = snapshot.value;
-            json!({"v":1,"epoch":snapshot.epoch,"elapsedMillis":snapshot.elapsed_millis,
+            let mut sample = json!({"v":1,"epoch":snapshot.epoch,"elapsedMillis":snapshot.elapsed_millis,
                 "ageMillis":snapshot.observed.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 "udpAllocations":value.udp_allocations,"streamAllocations":value.stream_allocations,
                 "streamConnections":value.stream_connections,
@@ -97,24 +104,37 @@ impl Policy {
                 "forwardedPackets":value.forwarded_packets,"droppedPackets":value.dropped_packets,
                 "streamErrors":value.stream_errors,"refusedStreams":value.refused_streams,
                 "allocationQuotaRefusals":value.allocation_quota_refusals,
-                "userQuotaRefusals":value.user_quota_refusals,"relayBindFailures":value.relay_bind_failures})
+                "userQuotaRefusals":value.user_quota_refusals,"relayBindFailures":value.relay_bind_failures});
+            if extended {
+                sample["v"] = json!(2);
+                sample["verifiedRequestRefusals"] = json!(value.verified_request_refusals);
+                sample["unverifiedRequestRefusals"] = json!(value.unverified_request_refusals);
+            }
+            sample
         });
         Ok(answer)
     }
     pub fn authorizer(&self) -> CredentialAuthorizer {
         let view = self.view.clone();
-        let healthy = self.healthy.clone();
+        let keeper = self.keeper();
         Arc::new(move |username| {
-            healthy.load(Ordering::Acquire)
-                && view.read().is_ok_and(|view| {
-                    view.lease.is_some_and(|until| until > Instant::now())
-                        && view
-                            .users
-                            .get(username)
-                            .is_some_and(|expires| *expires > crate::now())
-                })
+            view.read().is_ok_and(|view| {
+                (!keeper || view.lease.is_some_and(|until| until > Instant::now()))
+                    && view
+                        .users
+                        .get(username)
+                        .is_some_and(|entry| entry.expires > crate::now())
+            })
         })
     }
+
+    pub fn bind(&self, mut config: spry_turn::turn::Config) -> std::io::Result<Server> {
+        config.credential_authorizer = Some(self.authorizer());
+        let mut server = Server::bind(config)?;
+        server.watch_policy_changes(self.changed.clone());
+        Ok(server)
+    }
+
     pub fn before(
         &self,
         authority: &Authority,
@@ -123,6 +143,10 @@ impl Policy {
         body: &Value,
         now: u64,
     ) -> Result<Option<Value>> {
+        let Some(pairing) = &self.pairing else {
+            // The supervised handler has its own sealed-grant allowlist.
+            return Ok(None);
+        };
         match path {
             "/v1/credentials" => {
                 if !self.live() {
@@ -132,8 +156,8 @@ impl Policy {
             }
             "/v1/grants" | "/v1/grants/devices" | "/v1/grants/remove" | "/v1/node/lease"
             | "/v1/node/status" => {
-                if !authority.pairing_authorises(&self.pairing, key)
-                    || body.get("pairing").and_then(Value::as_str) != Some(self.pairing.as_str())
+                if !authority.pairing_authorises(pairing, key)
+                    || body.get("pairing").and_then(Value::as_str) != Some(pairing.as_str())
                 {
                     return Err(Refused(403, "Approval required."));
                 }
@@ -151,7 +175,11 @@ impl Policy {
                     }
                 }
                 if path == "/v1/node/lease" || path == "/v1/node/status" {
-                    if body.as_object().is_none_or(|body| body.len() != 2)
+                    let extended = path == "/v1/node/status"
+                        && body.get("metricsVersion").and_then(Value::as_u64) == Some(2);
+                    if body
+                        .as_object()
+                        .is_none_or(|body| body.len() != 2 + usize::from(extended))
                         || body.get("v") != Some(&json!(1))
                     {
                         return Err(Refused(400, "Invalid request."));
@@ -165,15 +193,12 @@ impl Policy {
                         // An old elapsed lease never brings old usernames back.
                         if view.lease.is_none_or(|until| until <= Instant::now()) {
                             view.users.clear();
-                            self.issued
-                                .lock()
-                                .map_err(|_| Refused(503, "Unavailable."))?
-                                .clear();
+                            self.changed.store(true, Ordering::Release);
                         }
                         view.lease = Some(Instant::now() + Duration::from_secs(LEASE_SECONDS));
                         return Ok(Some(json!({"v":1,"leaseSeconds":LEASE_SECONDS})));
                     }
-                    return Ok(Some(self.private_status(authority.config.ready)?));
+                    return Ok(Some(self.private_status(authority.config.ready, extended)?));
                 }
                 Ok(None)
             }
@@ -189,69 +214,91 @@ impl Policy {
         answer: &Value,
         now: u64,
     ) -> Result<()> {
-        let mut issued = self.issued.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            Refused(503, "Unavailable.")
-        })?;
+        if !matches!(
+            path,
+            "/v1/credentials" | "/v1/grants/remove" | "/v1/grants/devices"
+        ) {
+            return Ok(());
+        }
+        let token = body["grant"]
+            .as_str()
+            .ok_or(Refused(400, "Invalid request."))?;
         let mut view = self
             .view
             .write()
             .map_err(|_| Refused(503, "Unavailable."))?;
-        if path == "/v1/grants/devices" {
-            let token = body["grant"]
-                .as_str()
-                .ok_or(Refused(400, "Invalid request."))?;
-            if let Some(keys) = body["add"].as_array() {
-                for key in keys {
-                    let device = key.as_str().ok_or(Refused(400, "Invalid request."))?;
-                    let expiration = body["expiration"]
-                        .as_u64()
-                        .ok_or(Refused(400, "Invalid request."))?;
-                    view.limits
-                        .insert((token.into(), device.into()), expiration);
-                }
-            }
-        }
-        view.limits.retain(|(token, device), end| {
-            *end > now && authority.credential_access(token, device, now)
-        });
-        issued.retain(|_, entry| {
-            entry.expires > now
-                && view
-                    .limits
-                    .get(&(entry.token.clone(), entry.device.clone()))
-                    .is_some_and(|end| *end > now)
-        });
         if path == "/v1/credentials" {
             let username = answer["username"]
                 .as_str()
                 .ok_or(Refused(503, "Unavailable."))?;
-            if issued.len() >= MAX_ISSUED && !issued.contains_key(username) {
-                return Err(Refused(429, "Too many active logins."));
+            let expires = answer["expiresAt"]
+                .as_u64()
+                .ok_or(Refused(503, "Unavailable."))?;
+            // Check expiry on every use. Reclaim dead entries periodically
+            // and at capacity without rebuilding the whole map on each mint.
+            if now >= view.prune_at || view.users.len() >= MAX_ISSUED {
+                view.users.retain(|_, entry| entry.expires > now);
+                view.prune_at = now.saturating_add(60);
+                if view.users.len() >= MAX_ISSUED {
+                    return Err(Refused(429, "Too many active logins."));
+                }
             }
-            issued.insert(
+            view.users.insert(
                 username.into(),
                 Issued {
-                    token: body["grant"]
-                        .as_str()
-                        .ok_or(Refused(400, "Invalid request."))?
-                        .into(),
-                    device: key.into(),
-                    expires: answer["expiresAt"]
-                        .as_u64()
-                        .ok_or(Refused(503, "Unavailable."))?,
+                    scope: (token.into(), key.into()),
+                    expires,
                 },
             );
+            return Ok(());
         }
-        view.users = issued
-            .iter()
-            .filter_map(|(username, entry)| {
-                view.limits
-                    .get(&(entry.token.clone(), entry.device.clone()))
-                    .map(|end| (username.clone(), entry.expires.min(*end)))
-            })
-            .collect();
-        self.healthy.store(true, Ordering::Release);
+        if path == "/v1/grants/remove" {
+            // The authority already accepted the removal. Invalidate every
+            // login in that room, including repeated mints for the same key.
+            view.limits.retain(|(grant, _), _| grant != token);
+            view.users
+                .retain(|_, entry| entry.scope.0 != token && entry.expires > now);
+            self.changed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        if !self.keeper() {
+            // Supervised grants are always sealed. Registration cannot evict
+            // a device with a live login, and expiry was capped at issuance.
+            // Use the authority's accepted removal list. A mapping change
+            // can temporarily pause issuance without withdrawing other keys.
+            if let Some(removed) = body["remove"].as_array().filter(|keys| !keys.is_empty()) {
+                view.users.retain(|_, entry| {
+                    entry.expires > now
+                        && (entry.scope.0 != token
+                            || !removed
+                                .iter()
+                                .any(|key| key.as_str() == Some(&entry.scope.1)))
+                });
+                self.changed.store(true, Ordering::Release);
+            }
+            return Ok(());
+        }
+        if let Some(keys) = body["add"].as_array().filter(|keys| !keys.is_empty()) {
+            let end = body["expiration"]
+                .as_u64()
+                .ok_or(Refused(400, "Invalid request."))?;
+            for device in keys {
+                let device = device.as_str().ok_or(Refused(400, "Invalid request."))?;
+                view.limits.insert((token.into(), device.into()), end);
+            }
+        }
+        view.limits.retain(|(grant, device), end| {
+            *end > now && authority.credential_access(grant, device, now)
+        });
+        let View { users, limits, .. } = &mut *view;
+        users.retain(|_, entry| {
+            let Some(end) = limits.get(&entry.scope) else {
+                return false;
+            };
+            entry.expires = entry.expires.min(*end);
+            entry.expires > now
+        });
+        self.changed.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -266,12 +313,11 @@ impl Relay {
         state: Arc<ServiceState>,
         policy: Arc<Policy>,
     ) -> std::io::Result<Self> {
-        config.credential_authorizer = Some(policy.authorizer());
         // Browsers refresh this lease independently of their five-minute
         // login. A vanished NAT path must not hold a bounded relay port for
         // the remainder of that login while its replacement needs a port.
         config.max_allocation_lifetime = 30;
-        let mut server = Server::bind(config)?;
+        let mut server = policy.bind(config)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
@@ -491,6 +537,106 @@ mod tests {
     }
 
     #[test]
+    fn supervised_device_removal_invalidates_all_logins_even_after_immediate_readmission() {
+        let (mut state, pairing, keeper) = fixture();
+        let policy = Arc::new(Policy::new(None));
+        state.node_policy = Some(policy.clone());
+        state.lock().unwrap().set_vouching(true);
+        let now = crate::now();
+        let device = key(2);
+        let guest = key(3);
+        let grant = state
+            .api(
+                &keeper,
+                "/v1/grants",
+                &json!({"pairing":pairing,"scope":"02".repeat(32)}),
+                now,
+            )
+            .unwrap();
+        let token = &grant["token"];
+        let edit = |signer: &str, revision: u64, add: &[&str], remove: &[&str]| {
+            state.api(signer, "/v1/grants/devices",
+                &json!({"v":1,"pairing":pairing,"grant":token,"revision":revision,"add":add,"remove":remove}), now)
+        };
+        let other = key(4);
+        edit(&keeper, 1, &[&device, &other], &[]).unwrap();
+        let mint = |key: &str, t| {
+            state
+                .api(key, "/v1/credentials", &json!({"grant":token}), t)
+                .unwrap()
+        };
+        let allow = policy.authorizer();
+        let first = mint(&device, now);
+        let second = mint(&device, now);
+        let survivor = mint(&other, now);
+        let first = first["username"].as_str().unwrap();
+        let second = second["username"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(edit(&guest, 2, &[], &[&device]).unwrap_err().0, 403);
+        assert!(allow(first) && allow(second));
+        state.lock().unwrap().config.ready = false;
+        edit(&keeper, 2, &[], &[&device]).unwrap();
+        state.lock().unwrap().config.ready = true;
+        assert!(!allow(first) && !allow(second));
+        assert!(allow(survivor["username"].as_str().unwrap()));
+        edit(&keeper, 3, &[&device], &[]).unwrap();
+        let new = mint(&device, now);
+        assert!(allow(new["username"].as_str().unwrap()));
+        assert!(!allow(first) && !allow(second));
+
+        state
+            .api(
+                &device,
+                "/v1/grants/vouch",
+                &json!({"v":1,"grant":token,"add":[guest]}),
+                now,
+            )
+            .unwrap();
+        let end = now + spry_access::VOUCH_TTL;
+        let last = mint(&guest, end - 1);
+        assert_eq!(last["expiresAt"], end);
+        assert_eq!(last["accessExpiresAt"], end);
+        assert_eq!(
+            state
+                .api(&guest, "/v1/credentials", &json!({"grant":token}), end)
+                .unwrap_err()
+                .0,
+            403
+        );
+    }
+
+    #[test]
+    fn full_live_table_reclaims_only_expired_entries() {
+        let (mut state, pairing, keeper) = fixture();
+        let device = key(2);
+        let token = grant(&state, &pairing, &keeper, 1, &device);
+        let policy = Arc::new(Policy::new(None));
+        state.node_policy = Some(policy.clone());
+        let now = crate::now();
+        {
+            let mut view = policy.view.write().unwrap();
+            view.prune_at = now + 60;
+            for i in 0..MAX_ISSUED {
+                view.users.insert(
+                    i.to_string(),
+                    Issued {
+                        scope: (token.clone(), device.clone()),
+                        expires: if i == 0 { now + 1 } else { now + 300 },
+                    },
+                );
+            }
+        }
+        let mint = |at| state.api(&device, "/v1/credentials", &json!({"grant":token}), at);
+        assert_eq!(mint(now).unwrap_err().0, 429);
+        let next = mint(now + 1).unwrap();
+        let view = policy.view.read().unwrap();
+        assert_eq!(view.users.len(), MAX_ISSUED);
+        assert!(!view.users.contains_key("0"));
+        assert!(view.users.contains_key("1"));
+        assert!(view.users.contains_key(next["username"].as_str().unwrap()));
+    }
+
+    #[test]
     fn cached_credentials_are_revoked_per_room_and_unlisted_devices_stay_out() {
         let (state, pairing, keeper) = fixture();
         let device = key(2);
@@ -587,7 +733,8 @@ mod tests {
                 allocation_quota_refusals: 8,
                 user_quota_refusals: 9,
                 relay_bind_failures: 10,
-                ..Default::default()
+                verified_request_refusals: 11,
+                unverified_request_refusals: 12,
             },
         });
         let body = json!({"v":1,"pairing":pairing});
@@ -611,6 +758,40 @@ mod tests {
         assert!(private["metrics"].get("ageMillis").unwrap().is_u64());
         assert!(policy.status(true).get("metrics").is_none());
         assert_eq!(private["metrics"].as_object().unwrap().len(), 16);
+        let extended = json!({"v":1,"pairing":pairing,"metricsVersion":2});
+        let v2 = state
+            .api(&keeper, "/v1/node/status", &extended, crate::now())
+            .unwrap();
+        assert_eq!(v2["metrics"]["v"], 2);
+        assert_eq!(v2["metrics"]["verifiedRequestRefusals"], 11);
+        assert_eq!(v2["metrics"]["unverifiedRequestRefusals"], 12);
+        assert_eq!(v2["metrics"].as_object().unwrap().len(), 18);
+        assert_eq!(
+            state
+                .api(&key(3), "/v1/node/status", &extended, crate::now())
+                .unwrap_err()
+                .0,
+            403
+        );
+        assert_eq!(
+            state
+                .api(&keeper, "/v1/node/lease", &extended, crate::now())
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            state
+                .api(
+                    &keeper,
+                    "/v1/node/status",
+                    &json!({"v":1,"pairing":pairing,"metricsVersion":3}),
+                    crate::now()
+                )
+                .unwrap_err()
+                .0,
+            400
+        );
         assert!(!private.to_string().contains(&keeper));
         assert!(!private.to_string().contains(&pairing));
     }

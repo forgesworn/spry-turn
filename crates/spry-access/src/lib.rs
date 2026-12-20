@@ -1101,7 +1101,15 @@ impl Authority {
                     grant.used.insert(key.into(), now);
                 }
                 let renewed_expiration = grant.expires;
-                let access_expires = renewed_expiration.min(deadline.unwrap_or(u64::MAX));
+                // An embedded host enforcing live access also honours the
+                // registered device lease, especially a non-renewing vouch.
+                let access_expires = match deadline {
+                    Some(end) if enforced => renewed_expiration
+                        .min(end)
+                        .min(grant.member(key).map_or(now, |member| member.1)),
+                    Some(end) => renewed_expiration.min(end),
+                    None => renewed_expiration,
+                };
                 let expires = (now + 300).min(access_expires);
                 if (old != renewed_expiration || old_lease.is_some()) && self.save().is_err() {
                     let grant = self
@@ -1117,15 +1125,15 @@ impl Authority {
                     }
                     return Err(Refused(503, "Call access could not be renewed.").into());
                 }
-                let mut mac = Hmac::<Sha256>::new_from_slice(&self.config.secret)
-                    .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
-                mac.update(format!("spry-device-v1:{token}:{key}").as_bytes());
                 let label = if deadline.is_some() {
                     let mut label = [0u8; 12];
                     getrandom::fill(&mut label)
                         .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
                     hex(&label)
                 } else {
+                    let mut mac = Hmac::<Sha256>::new_from_slice(&self.config.secret)
+                        .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
+                    mac.update(format!("spry-device-v1:{token}:{key}").as_bytes());
                     hex(&mac.finalize().into_bytes())
                 };
                 let username = format!("{expires}:{}", &label[..24]);
@@ -1191,8 +1199,8 @@ impl Authority {
         let mut next = current.clone();
         for key in &remove {
             next.forget(key);
-            // Frees its device slot at once; issued credentials still lapse
-            // on their own within five minutes.
+            // Frees the slot at once. Hosts enforcing live access also
+            // withdraw issued logins before acknowledging this change.
             next.devices.remove(key);
         }
         let lease = now + GRANT_TTL;

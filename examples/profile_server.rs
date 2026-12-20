@@ -63,10 +63,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=60).contains(&seconds) {
         return Err("SPRY_PROFILE_SECONDS must be in 1..60".into());
     }
+    // Optional, static approximation of the keeper's read-side work. Only
+    // the generated loopback loader's time-prefixed names can be admitted.
+    let policy = env::var("SPRY_PROFILE_USERS").ok();
+    if let Some(users) = &policy {
+        use std::{collections::HashMap, sync::RwLock};
+        let count: usize = users.parse()?;
+        if !(1..=512).contains(&count) {
+            return Err("SPRY_PROFILE_USERS must be in 1..512".into());
+        }
+        let start = spry_turn::turn::unix_time();
+        let mut issued = HashMap::new();
+        for expires in start + 3600..=start + 3610 {
+            for i in 0..count {
+                issued.insert(format!("{expires}:bench{i}"), expires);
+            }
+        }
+        let view = RwLock::new(issued);
+        config.credential_authorizer = Some(Arc::new(move |name| {
+            view.read().is_ok_and(|users| {
+                users
+                    .get(name)
+                    .is_some_and(|end| *end > spry_turn::turn::unix_time())
+            })
+        }));
+    }
     let mut server = Server::bind(config)?;
+    if policy.is_some() {
+        server.watch_policy_changes(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    }
     let stop = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < stop {
         server.poll_once(Duration::from_millis(20))?;
+        if policy.is_some() {
+            std::hint::black_box(server.relay_metrics());
+        }
     }
     Ok(())
 }
