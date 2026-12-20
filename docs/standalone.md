@@ -59,10 +59,12 @@ relay polls it at most 50 ms apart to free idle revoked allocations. Revoking
 one room does not rotate the common secret or end another room's calls.
 Restarting the service starts with no issued usernames or desk lease.
 
-Signed `POST /v1/node/status`, with the same body as the lease request,
-returns only readiness, lease state, allocation count and forwarded byte
-count. The profile's unauthenticated `GET /v1/status` has the same bounded
-shape, with no address, room id, key or login. Issued username state has a
+The profile's unauthenticated `GET /v1/status` returns readiness, lease
+state, allocation count and forwarded byte count, with no address, room id,
+key or login. Signed `POST /v1/node/status`, with the same body as the lease
+request, adds [aggregate metrics](api.md#private-node-observation).
+Include `"metricsVersion":2` for request refusals split by address
+verification. Issued username state has a
 16,384-entry cap; reaching it refuses further issuance rather than evicting
 live logins.
 

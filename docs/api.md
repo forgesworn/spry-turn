@@ -57,6 +57,7 @@ loopback-only listener; embedding hosts must enforce the same policy.
 | `Server::bind(config: Config)` | `io::Result<Server>` |
 | `server.local_addr()` | `io::Result<SocketAddr>` |
 | `server.poll_once(timeout: Duration)` | `io::Result<()>`; processes readiness and expiry work |
+| `server.watch_policy_changes(changed: Arc<AtomicBool>)` | Opt in to scanning idle allocations on a policy change or a 50 ms deadline. Give each server its own flag and call `changed.store(true, Ordering::Release)` after publishing changes to the callback's shared state. The server clears the flag before each notified scan. |
 | `server.stats()` | Copy of `limits::Stats` aggregate counters |
 | `server.relay_metrics()` | Copy of `turn::RelayMetrics`: UDP/stream allocation gauges, open streams, per-transport forwarded payload bytes, forwarded/dropped packets, stream errors, separate connection/allocation capacity refusals and request refusals by budget |
 | `server.allocation_count()` | Current number of allocations |
@@ -67,6 +68,13 @@ The library starts no threads. A host must keep polling and drop `Server`
 when it wants to close listeners and allocations. `Stats` contains
 `forwarded_packets`, `forwarded_bytes` and `dropped_packets`; these are
 process-local counters, not a remote monitoring or billing API.
+
+Without a change flag, a configured authoriser keeps its original per-poll
+scan. Both modes check the live authoriser for payloads and authenticated
+requests. The flag does not wake a blocked poll. The relay caps its wait
+at the next scan deadline, subject to host scheduling. A continuously busy
+UDP or accept socket yields after 32 attempts, including rejected traffic.
+The next poll resumes outstanding work without waiting for another event.
 
 ### Private node observation
 
@@ -84,8 +92,9 @@ uses half the advertised lifetime below two minutes, giving this profile a
 
 In the private-node profile, `POST /v1/node/status` requires the existing
 paired authority and signed HTTP proof. It adds `metrics` to the legacy
-status fields. The unauthenticated `GET /v1/status` also carries a `paired`
-boolean for owner-page feedback. No participant addresses, usernames, pairing
+status fields. The keeper's unauthenticated `GET /v1/status` omits metrics.
+The ordinary service includes a `paired` boolean for owner-page feedback.
+No participant addresses, usernames, pairing
 identifiers, room identifiers or content appear.
 
 `metrics` is `null` until the relay has produced a sample. Version 1 contains
@@ -97,6 +106,12 @@ identifiers, room identifiers or content appear.
 zero on relay start; gauges describe the sample. A consumer must reject
 stale observations and reset rate calculations after an outage, epoch
 change, non-increasing elapsed time or counter decrease.
+
+The default signed body is `{"v":1,"pairing":"<pairing-id>"}`. Add
+`"metricsVersion":2` to request a sample with `metrics.v` equal to 2.
+It adds `verifiedRequestRefusals` and `unverifiedRequestRefusals`, which
+count drops under the [two request budgets](operations.md#resource-controls).
+The version selector applies only to status. The lease request is unchanged.
 
 Forwarded bytes count accepted payload in both directions, excluding
 STUN/TURN/TLS headers. Stream bytes count payload accepted into the output
@@ -209,7 +224,10 @@ any `v` other than 1 (400 "Invalid request."). Keys are distinct lowercase
   entry with 403 "Call access has expired.", the same refusal as an expired
   grant, before counting it against the 32 concurrent device slots. A
   confirmed entry's lease renews to 30 days on use once fewer than 29 days
-  remain.
+  remain. Keeper-controlled and supervised relays check issued usernames
+  against live grants. They limit login expiry to the device's authorisation,
+  including a non-renewing vouch. Removing a device or its grant invalidates
+  its cached logins before the success reply.
 
 A grant is enforced when `Config::seal` is `Required`, or when it is `Auto`
 (the default) and the grant is sealed. `Off` stores registrations and

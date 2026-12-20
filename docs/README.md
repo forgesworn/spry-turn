@@ -19,6 +19,7 @@ performance and explicit compatibility gaps. The source and GitHub prereleases a
 | Run the same node inside an app's own process (Android), or find the release downloads | [Embedding the relay](embedding.md) |
 | Open your own relay to anyone, optionally advertised on Nostr | [Public mode](public-mode.md) |
 | Inspect current throughput, latency and resource measurements | [Standalone qualification](qualification-0.2.1.md), [historical benchmarks](benchmarks.md) |
+| Reproduce the live-access and stream memory comparison | [Portable relay comparison](portable-performance.md) |
 | Reproduce optional performance experiments | [Batching, process scaling and PGO](performance-experiments.md) |
 | Test the actual KithMoot web client with an owner-selected relay | [KithMoot acceptance](kithmoot-acceptance.md) |
 | Review self-hosting goals, publisher boundaries and acceptance gates | [Goals and acceptance](../GOALS.md) |

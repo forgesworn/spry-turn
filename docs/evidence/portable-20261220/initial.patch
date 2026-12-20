@@ -1,0 +1,35 @@
+--- a/src/turn.rs
++++ b/src/turn.rs
+@@ -368,4 +368,3 @@
+     #[cfg(feature = "tls")]
+-    // Plain TCP entries and empty map slots only need the pointer.
+-    tls: Option<Box<rustls::ServerConnection>>,
++    tls: Option<rustls::ServerConnection>,
+ }
+@@ -401,21 +400,2 @@
+         }
+-        // When there is no older plaintext, let rustls accept this frame
+-        // directly. Keep any unaccepted suffix for the normal flush path.
+-        #[cfg(feature = "tls")]
+-        let bytes = if let Some(tls) = self.tls.as_mut().filter(|_| self.output.is_empty()) {
+-            match tls.writer().write(bytes) {
+-                Ok(n) => &bytes[n..],
+-                Err(e)
+-                    if matches!(
+-                        e.kind(),
+-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+-                    ) =>
+-                {
+-                    bytes
+-                }
+-                Err(e) => return Err(e),
+-            }
+-        } else {
+-            bytes
+-        };
+         self.output.extend_from_slice(bytes);
+@@ -1425,3 +1405,3 @@
+                         conn.set_buffer_limit(Some(MAX_QUEUE));
+-                        Some(Box::new(conn))
++                        Some(conn)
+                     }

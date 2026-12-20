@@ -1,0 +1,240 @@
+{
+  "schema": 1,
+  "source": {
+    "parent": "98b1a1a9c7985f8faa2b9226b361b25ae66aa111f861b0ee56be0428c7626421",
+    "candidate": "98b1a1a9c7985f8faa2b9226b361b25ae66aa111f861b0ee56be0428c7626421"
+  },
+  "binaries": {
+    "parent": {
+      "sha256": "46d9f41e4d0a64ec9135f62277c9b1b58f61aa324da72df874062a9978646c6b",
+      "bytes": 1231152,
+      "architectures": [
+        "arm64"
+      ]
+    },
+    "candidate": {
+      "sha256": "46d9f41e4d0a64ec9135f62277c9b1b58f61aa324da72df874062a9978646c6b",
+      "bytes": 1231152,
+      "architectures": [
+        "arm64"
+      ]
+    },
+    "loader": {
+      "sha256": "96a7533aaf0dfe4bad7c6a1556e659c03802a09b7d96539e8ff3a847929877b4",
+      "bytes": 1314320,
+      "architectures": [
+        "arm64"
+      ]
+    }
+  },
+  "machine": {
+    "cpu": "Apple M1",
+    "system": "Darwin",
+    "release": "23.6.0",
+    "load_before": [
+      18.841796875,
+      25.8447265625,
+      22.642578125
+    ],
+    "load_after": [
+      17.57177734375,
+      25.21630859375,
+      22.4736328125
+    ]
+  },
+  "method": {
+    "pairs": 2,
+    "order": "AB, BA, repeated",
+    "transport": "tls",
+    "clients": 16,
+    "payload_bytes": 160,
+    "window": 1,
+    "seconds_floor": 3.0,
+    "round_trip_floor": 50000,
+    "workers": 4,
+    "offered_round_trips_per_second": 0,
+    "limits": "Closed-loop saturation, not equal offered rate or capacity. CPU includes setup, warm-up, latency and resource inspection; normalisation includes every verified forward. RSS excludes kernel memory. Existing host workloads remain. No failed run is replaced."
+  },
+  "runs": [
+    {
+      "transport": "tls",
+      "tls": {
+        "protocol": "TLSv1_3",
+        "cipher": "TLS13_AES_256_GCM_SHA384"
+      },
+      "clients": 16,
+      "load_workers": 4,
+      "payload_bytes": 160,
+      "window": 1,
+      "round_trips": 81843,
+      "minimum_seconds": 3,
+      "delivered_forwarded_packets": 163686,
+      "seconds": 3.000199,
+      "packets_per_second": 54558.4,
+      "payload_mbps": 69.8,
+      "round_trip_p50_us": 38.125,
+      "round_trip_p99_us": 151.75,
+      "loaded_round_trip_p50_us": 85.417,
+      "loaded_round_trip_p99_us": 808.459,
+      "loaded_latency_observations": 1276,
+      "loaded_latency_retained": 1276,
+      "setup_ms": 39.936,
+      "loss_or_corruption": 0,
+      "offered_round_trips_per_second": 0,
+      "scheduled_round_trip_p99_us": 0.0,
+      "dispatch_lateness_p99_us": 0.0,
+      "missed_dispatch_slots": 0,
+      "server": "parent",
+      "idle_rss_bytes": 2211840,
+      "loaded_rss_bytes": 2490368,
+      "peak_sampled_rss_bytes": 4587520,
+      "server_cpu_seconds": 1.305692,
+      "total_workload_wall_seconds": 3.150625,
+      "binary_bytes": 1231152,
+      "loaded_udp_sockets": 17,
+      "process_descriptors": 39,
+      "kernel_socket_memory": null,
+      "kernel_socket_memory_unavailable": "No supported process-attributed kernel-memory measurement on this host; RSS is process memory only",
+      "pair": 1,
+      "all_verified_forwards": 168198,
+      "cpu_seconds_per_verified_forward": 7.762827144199099e-06
+    },
+    {
+      "transport": "tls",
+      "tls": {
+        "protocol": "TLSv1_3",
+        "cipher": "TLS13_AES_256_GCM_SHA384"
+      },
+      "clients": 16,
+      "load_workers": 4,
+      "payload_bytes": 160,
+      "window": 1,
+      "round_trips": 97232,
+      "minimum_seconds": 3,
+      "delivered_forwarded_packets": 194464,
+      "seconds": 3.000247,
+      "packets_per_second": 64816.0,
+      "payload_mbps": 83.0,
+      "round_trip_p50_us": 90.084,
+      "round_trip_p99_us": 937.167,
+      "loaded_round_trip_p50_us": 92.709,
+      "loaded_round_trip_p99_us": 684.833,
+      "loaded_latency_observations": 1520,
+      "loaded_latency_retained": 1520,
+      "setup_ms": 63.601,
+      "loss_or_corruption": 0,
+      "offered_round_trips_per_second": 0,
+      "scheduled_round_trip_p99_us": 0.0,
+      "dispatch_lateness_p99_us": 0.0,
+      "missed_dispatch_slots": 0,
+      "server": "candidate",
+      "idle_rss_bytes": 2211840,
+      "loaded_rss_bytes": 2588672,
+      "peak_sampled_rss_bytes": 4636672,
+      "server_cpu_seconds": 1.608281,
+      "total_workload_wall_seconds": 3.360883,
+      "binary_bytes": 1231152,
+      "loaded_udp_sockets": 17,
+      "process_descriptors": 39,
+      "kernel_socket_memory": null,
+      "kernel_socket_memory_unavailable": "No supported process-attributed kernel-memory measurement on this host; RSS is process memory only",
+      "pair": 1,
+      "all_verified_forwards": 198976,
+      "cpu_seconds_per_verified_forward": 8.082788879060791e-06
+    },
+    {
+      "transport": "tls",
+      "tls": {
+        "protocol": "TLSv1_3",
+        "cipher": "TLS13_AES_256_GCM_SHA384"
+      },
+      "clients": 16,
+      "load_workers": 4,
+      "payload_bytes": 160,
+      "window": 1,
+      "round_trips": 68928,
+      "minimum_seconds": 3,
+      "delivered_forwarded_packets": 137856,
+      "seconds": 3.000344,
+      "packets_per_second": 45946.7,
+      "payload_mbps": 58.8,
+      "round_trip_p50_us": 136.667,
+      "round_trip_p99_us": 2675.083,
+      "loaded_round_trip_p50_us": 90.708,
+      "loaded_round_trip_p99_us": 1090.125,
+      "loaded_latency_observations": 1072,
+      "loaded_latency_retained": 1072,
+      "setup_ms": 145.842,
+      "loss_or_corruption": 0,
+      "offered_round_trips_per_second": 0,
+      "scheduled_round_trip_p99_us": 0.0,
+      "dispatch_lateness_p99_us": 0.0,
+      "missed_dispatch_slots": 0,
+      "server": "candidate",
+      "idle_rss_bytes": 2031616,
+      "loaded_rss_bytes": 2654208,
+      "peak_sampled_rss_bytes": 4341760,
+      "server_cpu_seconds": 1.259817,
+      "total_workload_wall_seconds": 3.766501,
+      "binary_bytes": 1231152,
+      "loaded_udp_sockets": 17,
+      "process_descriptors": 39,
+      "kernel_socket_memory": null,
+      "kernel_socket_memory_unavailable": "No supported process-attributed kernel-memory measurement on this host; RSS is process memory only",
+      "pair": 2,
+      "all_verified_forwards": 142368,
+      "cpu_seconds_per_verified_forward": 8.849018037761295e-06
+    },
+    {
+      "transport": "tls",
+      "tls": {
+        "protocol": "TLSv1_3",
+        "cipher": "TLS13_AES_256_GCM_SHA384"
+      },
+      "clients": 16,
+      "load_workers": 4,
+      "payload_bytes": 160,
+      "window": 1,
+      "round_trips": 62680,
+      "minimum_seconds": 3,
+      "delivered_forwarded_packets": 125360,
+      "seconds": 3.000285,
+      "packets_per_second": 41782.7,
+      "payload_mbps": 53.5,
+      "round_trip_p50_us": 132.25,
+      "round_trip_p99_us": 6004.417,
+      "loaded_round_trip_p50_us": 65.708,
+      "loaded_round_trip_p99_us": 2163.875,
+      "loaded_latency_observations": 976,
+      "loaded_latency_retained": 976,
+      "setup_ms": 49.767,
+      "loss_or_corruption": 0,
+      "offered_round_trips_per_second": 0,
+      "scheduled_round_trip_p99_us": 0.0,
+      "dispatch_lateness_p99_us": 0.0,
+      "missed_dispatch_slots": 0,
+      "server": "parent",
+      "idle_rss_bytes": 2342912,
+      "loaded_rss_bytes": 2605056,
+      "peak_sampled_rss_bytes": 4718592,
+      "server_cpu_seconds": 1.087196,
+      "total_workload_wall_seconds": 3.802817,
+      "binary_bytes": 1231152,
+      "loaded_udp_sockets": 17,
+      "process_descriptors": 39,
+      "kernel_socket_memory": null,
+      "kernel_socket_memory_unavailable": "No supported process-attributed kernel-memory measurement on this host; RSS is process memory only",
+      "pair": 2,
+      "all_verified_forwards": 129872,
+      "cpu_seconds_per_verified_forward": 8.37128865344339e-06
+    }
+  ],
+  "paired_median_candidate_parent_ratios": {
+    "packets_per_second": 1.143834924861257,
+    "loaded_rss_bytes": 1.029170804369414,
+    "peak_sampled_rss_bytes": 0.9654265873015873,
+    "cpu_seconds_per_verified_forward": 1.0491423848978716,
+    "loaded_round_trip_p50_us": 1.2329202992261685,
+    "loaded_round_trip_p99_us": 0.6754340563747594
+  }
+}

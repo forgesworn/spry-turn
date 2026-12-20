@@ -47,6 +47,7 @@ These files provide navigation and source context for readers and tools. They do
 
 - [Native M4 benchmarks](https://github.com/forgesworn/spry-turn/blob/main/docs/benchmarks.md): Matched ARM64 coturn comparison, raw evidence and resource trade-offs.
 - [Current standalone qualification](https://github.com/forgesworn/spry-turn/blob/main/docs/qualification-0.2.1.md): Bounded-port UDP/TCP/TLS measurements, controlled tuning, latency and resource limits.
+- [Portable relay comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md): Live access, stream memory, socket throughput and round-trip variation against 0.5.3, with same-build controls.
 - [KithMoot acceptance](https://github.com/forgesworn/spry-turn/blob/main/docs/kithmoot-acceptance.md): Actual web application with operator credentials, generated media and explicit physical-phone gates.
 - [Performance experiments](https://github.com/forgesworn/spry-turn/blob/main/docs/performance-experiments.md): Separate Linux batching, process scaling and profile-guided experiments; no implied runtime integration.
 - [Verification](https://github.com/forgesworn/spry-turn/blob/main/docs/verification.md): Actual local/CI evidence and explicitly unqualified gates.

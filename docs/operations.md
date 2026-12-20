@@ -88,7 +88,7 @@ shared secret to calling clients.
 The `spry-node` standard profile starts the relay with 32 allocations, 8 per
 credential, 64 connections and 1000000 bytes per second. An operator can configure
 the first three with `SPRY_MAX_ALLOCATIONS`, `SPRY_MAX_ALLOCATIONS_PER_USER` and
-`SPRY_MAX_TCP_CONNECTIONS` (decimal integers from 1 to 512, 32 and 256 respectively; the
+`SPRY_MAX_TCP_CONNECTIONS` (decimal integers from 1 to 512, 64 and 512 respectively; the
 per-credential cap may not exceed the total), and set the rate with
 `SPRY_BYTES_PER_SECOND`. Invalid values refuse startup. The private-node
 profile does not read these settings. See
@@ -129,7 +129,9 @@ slots each, allocated at startup: addresses that hash to the same slot share
 an allowance, and memory does not grow with the number of addresses seen.
 Requests refused by these budgets are dropped without a reply and counted by
 the library's `relay_metrics()` as `unverified_request_refusals` and
-`verified_request_refusals`; the HTTP status does not report them.
+`verified_request_refusals`. A keeper can also request
+[version 2 metrics](api.md#private-node-observation) on signed status calls.
+Public status omits these counters.
 Relayed payload, ChannelData and Send indications use none of these
 budgets. The challenge a relay sends in reply
 to a request without credentials is 88 bytes plus the realm, rounded up to a
@@ -165,6 +167,14 @@ one source.
 
 The allocation limit does not reserve memory or raise the process's file
 descriptor limit. Authentication and stream setup also consume resources.
+Connections allocate application input and output buffers when data arrives.
+An idle connection still needs socket and connection state, plus TLS state
+where applicable.
+
+Each busy UDP listener, connected client socket, allocation socket or
+accept queue yields after 32 attempts. Rejected traffic also uses this
+allowance. The relay resumes unfinished work on the next poll so quiet
+clients and expiry checks can progress during a sustained burst.
 
 TCP/TLS input is parsed between reads: a burst of valid frames can exceed
 the 128 KiB input limit in total without requiring a larger queue. Each

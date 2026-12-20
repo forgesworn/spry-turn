@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "kind": "standalone-local-sustained-qualification",
+  "seed": 7411,
+  "requested_churn_seconds": 60,
+  "binary_sha256": "77a83a1fabbf86265249d7b9ae15819756b70c7dd2331856ca1db231f100c328",
+  "binary_version": "spry-turn 0.5.3",
+  "harness_source_sha256": {
+    "tests/stress.py": "088a68026f50497a781c03e72622db6c335efe024010a6380f088faff8c8b111",
+    "tests/interop.py": "0c2007477f92e15d49039650a1a3da291c0a028add10b7b16f818e20f1e623c8"
+  },
+  "passed": true,
+  "phases": {
+    "churn": {
+      "rounds": 987,
+      "allocations": 7897,
+      "signed_exhaustions": 987,
+      "tampered_nonce_rejections": 987,
+      "wrong_key_rejections": 987,
+      "private_peer_rejections": 987,
+      "stable_roundtrips": 987,
+      "refreshed_roundtrips": 110,
+      "churn_roundtrips": 6909,
+      "client_transports": [
+        "udp",
+        "tcp",
+        "tls"
+      ],
+      "configured_relay_ports": 8,
+      "max_churn_rounds_per_second": 25,
+      "issued_control_requests": 34660,
+      "observed_seconds": 60.388,
+      "resources": {
+        "baseline": {
+          "rss_bytes": 2244608,
+          "open_descriptors": 9
+        },
+        "final": {
+          "rss_bytes": 4128768,
+          "open_descriptors": 9
+        },
+        "max_sampled_rss_bytes": 4259840,
+        "max_sampled_open_descriptors": 9,
+        "samples": 29,
+        "rss_regression_budget_bytes": 16777216,
+        "scope": "Server-only coarse process RSS/FD sampling; excludes kernel socket memory and does not prove absence of leaks."
+      }
+    },
+    "loss_and_jitter": {
+      "sent_roundtrips": 256,
+      "received_roundtrips": 162,
+      "incomplete_roundtrips": 94,
+      "proxy_dropped_datagrams": 94,
+      "proxy_delayed_datagrams": 372,
+      "reordered_roundtrips": 55,
+      "max_injected_delay_ms": 8,
+      "scope": "Seeded userspace UDP proxy; corruption/duplicates forbidden, loss/reordering permitted."
+    },
+    "credential_expiry": {
+      "live_credential_expiry_rejected": true,
+      "expired_allocate_rejected": true,
+      "new_credential_recovery": true
+    },
+    "slow_streams": {
+      "connection_limit": 2,
+      "saturated_partial_streams": 2,
+      "extra_stream_rejected": true,
+      "absolute_unauthenticated_timeout_recovered": true,
+      "unrelated_udp_roundtrips": 80,
+      "observed_seconds": 17.062
+    },
+    "slow_readers": {
+      "transports": [
+        {
+          "client_transport": "tcp",
+          "paused_inbound_bytes": 57600,
+          "ordered_frames_drained": 48,
+          "post_drain_roundtrip_and_refresh": true,
+          "unrelated_udp_progress": true
+        },
+        {
+          "client_transport": "tls",
+          "paused_inbound_bytes": 57600,
+          "ordered_frames_drained": 48,
+          "post_drain_roundtrip_and_refresh": true,
+          "unrelated_udp_progress": true
+        }
+      ],
+      "scope": "Paused readers and drain/resume over real sockets. OS buffers vary; the public test does not prove an internal WouldBlock event."
+    },
+    "control_burst_recovery": {
+      "offered_binding_requests": 10000,
+      "received_binding_responses": 4583,
+      "offered_requests_per_second": 32887,
+      "post_burst_channel_roundtrip_and_refresh": true,
+      "scope": "A finite UDP control burst; absent replies can reflect socket buffers as well as control admission. Tests recovery, not drop attribution."
+    }
+  },
+  "elapsed_seconds": 85.43
+}

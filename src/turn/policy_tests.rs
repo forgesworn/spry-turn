@@ -29,6 +29,120 @@ fn accept_stream(server: &mut Server) {
     drive_until(server, |server| server.connections.len() > connections);
 }
 
+// A successful send can still be waiting for loopback dispatch on macOS.
+// Give the queued burst a trip through the interface before forcing a poll
+// with no readiness edge. Keep the marker off the socket under test.
+fn finish_loopback_burst() {
+    let marker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    marker
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let address = marker.local_addr().unwrap();
+    marker.send_to(&[1], address).unwrap();
+    assert_eq!(marker.recv_from(&mut [0; 1]).unwrap(), (1, address));
+}
+
+#[test]
+fn idle_connections_allocate_no_application_buffers() {
+    let (server, _clients, tokens) = batch_output_fixture(8);
+    for token in tokens {
+        let conn = &server.connections[&token];
+        assert_eq!(conn.input.capacity() + conn.output.capacity(), 0);
+    }
+}
+
+#[test]
+fn listener_yields_to_a_quiet_stream_and_resumes_without_a_readiness_edge() {
+    let (mut server, mut streams, tokens) = batch_output_fixture(1);
+    let quiet = &mut streams[0];
+    quiet.set_nonblocking(false).unwrap();
+    quiet
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let request = Builder::new(BINDING, 0, [8; 12]).finish(None);
+    quiet.write_all(&request).unwrap();
+    wait_for_queued(&server, tokens[0], request.len());
+    server.queue_stream(tokens[0]);
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.connect(server.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    // Charge even discarded datagrams. Leave the only valid one for turn two.
+    for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+        client.send(&[0]).unwrap();
+    }
+    client.send(&request).unwrap();
+    finish_loopback_burst();
+    server
+        .poll
+        .registry()
+        .deregister(&mut server.listener)
+        .unwrap();
+    server.pending_io.insert(UDP);
+    let before = Instant::now();
+    server.sweep_at = before;
+    server.poll_once(Duration::ZERO).unwrap();
+    binding_response(quiet, [8; 12]);
+    assert!(server.sweep_at > before);
+    assert!(server.pending_io.contains(&UDP));
+    server.poll_once(Duration::ZERO).unwrap();
+    assert!(server.pending_io.is_empty());
+    let mut response = [0; 256];
+    let n = client.recv(&mut response).unwrap();
+    assert_eq!(Message::parse(&response[..n]).unwrap().transaction, [8; 12]);
+}
+
+#[test]
+fn watched_policy_skips_idle_scans_but_observes_changes_expiry_and_live_packets() {
+    use std::sync::atomic::AtomicUsize;
+    let (mut server, _streams, tokens) = batch_output_fixture(1);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let datagram = Client::Datagram(udp.local_addr().unwrap());
+    let stream = Client::Stream(tokens[0]);
+    batch_output_relay(&mut server, datagram, peer.local_addr().unwrap());
+    batch_output_relay(&mut server, stream, peer.local_addr().unwrap());
+    server.allocations.get_mut(&stream).unwrap().username = "other".into();
+    let count = Arc::new(AtomicUsize::new(0));
+    let allowed = Arc::new(AtomicBool::new(true));
+    let calls = count.clone();
+    let gate = allowed.clone();
+    server.config.credential_authorizer = Some(Arc::new(move |name| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        name == "other" || gate.load(Ordering::Acquire)
+    }));
+    let changed = Arc::new(AtomicBool::new(false));
+    server.watch_policy_changes(changed.clone());
+    server.poll_once(Duration::ZERO).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    server.policy_at = Instant::now() + Duration::from_secs(60);
+    for _ in 0..100 {
+        server.poll_once(Duration::ZERO).unwrap();
+        let metrics = server.relay_metrics();
+        assert_eq!(
+            (metrics.udp_allocations, metrics.stream_allocations),
+            (1, 1)
+        );
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    // Withhold notification to check that the data path is never cached.
+    allowed.store(false, Ordering::Release);
+    server.receive(datagram, udp.local_addr().unwrap(), &[0x40, 0, 0, 1, 7]);
+    assert_eq!(server.stats().forwarded_packets, 0);
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    changed.store(true, Ordering::Release);
+    server.poll_once(Duration::ZERO).unwrap();
+    assert_eq!(server.relay_metrics().udp_allocations, 0);
+    assert_eq!(server.relay_metrics().stream_allocations, 1);
+    assert!(!changed.load(Ordering::Acquire));
+    server.config.credential_authorizer = Some(Arc::new(|_| false));
+    server.policy_at = Instant::now();
+    server.poll_once(Duration::ZERO).unwrap();
+    assert!(server.connections.is_empty());
+    assert_eq!(server.relay_metrics().stream_allocations, 0);
+}
+
 fn wait_for_queued(server: &Server, token: Token, bytes: usize) {
     let mut queued = vec![0; bytes];
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -82,7 +196,6 @@ fn batch_output_fixture(count: usize) -> (Server, Vec<std::net::TcpStream>, Vec<
     (server, clients, tokens)
 }
 
-#[cfg(all(feature = "connected-udp", unix))]
 fn batch_output_relay(
     server: &mut Server,
     client: Client,
@@ -101,7 +214,7 @@ fn batch_output_relay(
     let expires = Instant::now() + Duration::from_secs(60);
     // Generated authorised state isolates storage ownership from auth.
     // Direct receive_peer calls do not need a registered relay readiness edge.
-    server.allocations.insert(
+    server.insert_allocation(
         client,
         Allocation {
             socket,
@@ -131,6 +244,42 @@ fn batch_output_relay(
         },
     );
     (token, address)
+}
+
+#[test]
+fn a_yielding_peer_flushes_each_turn_and_resumes_without_an_edge() {
+    let (mut server, mut clients, tokens) = batch_output_fixture(1);
+    let key = Client::Stream(tokens[0]);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (token, address) = batch_output_relay(&mut server, key, peer.local_addr().unwrap());
+    let stream = &mut clients[0];
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    for i in 0..=SOCKET_ATTEMPTS_PER_TURN {
+        peer.send_to(&[i as u8; 4], address).unwrap();
+    }
+    finish_loopback_burst();
+    server.pending_io.insert(token);
+    for (start, end) in [
+        (0, SOCKET_ATTEMPTS_PER_TURN),
+        (SOCKET_ATTEMPTS_PER_TURN, SOCKET_ATTEMPTS_PER_TURN + 1),
+    ] {
+        server.poll_once(Duration::ZERO).unwrap();
+        assert_eq!(server.stats().forwarded_packets, end as u64);
+        assert_eq!(server.pending_io.contains(&token), start == 0);
+        for i in start..end {
+            let mut frame = [0; 8];
+            stream.read_exact(&mut frame).unwrap();
+            assert_eq!(frame[..4], [0x40, 0, 0, 4]);
+            assert_eq!(frame[4..], [i as u8; 4]);
+        }
+    }
+    server.pending_io.insert(token);
+    server.remove_allocation(key);
+    server.poll_once(Duration::ZERO).unwrap();
+    assert!(server.pending_io.is_empty());
 }
 
 #[test]
@@ -617,8 +766,9 @@ fn batch_output_excludes_udp_and_tls() {
         let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(NoCertificate));
-        server.connections.get_mut(&tokens[0]).unwrap().tls =
-            Some(rustls::ServerConnection::new(Arc::new(config)).unwrap());
+        server.connections.get_mut(&tokens[0]).unwrap().tls = Some(Box::new(
+            rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+        ));
         assert!(!server.peer_return_batch(key).enabled);
     }
     server.close(tokens[0]);
@@ -963,8 +1113,9 @@ fn tls_control_reads_consume_budget_without_plaintext_or_false_eof() {
     let tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(NoCertificate));
-    server.connections.get_mut(&token).unwrap().tls =
-        Some(rustls::ServerConnection::new(Arc::new(tls)).unwrap());
+    server.connections.get_mut(&token).unwrap().tls = Some(Box::new(
+        rustls::ServerConnection::new(Arc::new(tls)).unwrap(),
+    ));
     // A TLS handshake-record fragment produces no application plaintext.
     client.write_all(&[22]).unwrap();
     wait_for_queued(&server, token, 1);
@@ -1154,12 +1305,20 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
     let tail = vec![0x79; 512];
     let conn = server.connections.get_mut(&token).unwrap();
     assert!(!conn.writable_interest, "handshake output already drained");
+    conn.tls
+        .as_mut()
+        .unwrap()
+        .set_buffer_limit(Some(prefix.len()));
+    conn.queue(&prefix).unwrap();
+    assert_eq!(conn.output.capacity(), 0, "TLS accepted the whole frame");
     let tls = conn.tls.as_mut().unwrap();
-    tls.set_buffer_limit(Some(prefix.len()));
-    assert_eq!(tls.writer().write(&prefix).unwrap(), prefix.len());
     assert!(tls.wants_write());
     assert_eq!(tls.writer().write(b"not accepted").unwrap(), 0);
     conn.queue(&tail).unwrap();
+    assert_eq!(
+        conn.output, tail,
+        "a blocked TLS writer must retain the tail"
+    );
     conn.update_interest(server.poll.registry(), token, true)
         .unwrap();
     assert!(conn.writable_interest);
@@ -1206,7 +1365,18 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
         "no new client plaintext was supplied"
     );
 
-    let expected = [prefix, tail].concat();
+    // A partial write leaves only the suffix in the application queue. The
+    // next frame must follow that suffix even after TLS capacity reopens.
+    let partial = vec![0x82; 1536];
+    let next = vec![0x23; 64];
+    let conn = server.connections.get_mut(&token).unwrap();
+    conn.queue(&partial).unwrap();
+    assert_eq!(conn.output, partial[prefix.len()..]);
+    conn.tls.as_mut().unwrap().set_buffer_limit(Some(MAX_QUEUE));
+    conn.queue(&next).unwrap();
+    assert_eq!(conn.output, [&partial[prefix.len()..], &next].concat());
+    assert!(!conn.flush().unwrap());
+    let expected = [prefix, tail, partial, next].concat();
     let mut received = Vec::new();
     let mut buffer = [0; 4096];
     let receive_deadline = Instant::now() + Duration::from_secs(5);
@@ -1262,7 +1432,7 @@ fn two_allocations(
         let address = relay_socket.local_addr().unwrap();
         let token = server.relays.reserve(key);
         let expires = Instant::now() + Duration::from_secs(60);
-        server.allocations.insert(
+        server.insert_allocation(
             key,
             Allocation {
                 socket: relay_socket,
@@ -1914,7 +2084,7 @@ fn relay_overload_preserves_stream_and_resumes_both_framing_paths() {
         let expires = Instant::now() + Duration::from_secs(60);
         // Generated authorised state isolates overload from the separately
         // tested authentication path; both actual UDP framing branches run.
-        server.allocations.insert(
+        server.insert_allocation(
             key,
             Allocation {
                 socket: relay_socket,
@@ -2145,7 +2315,7 @@ fn recovered_relay_packet(channel: Option<u16>) {
     let address = relay_socket.local_addr().unwrap();
     let relay_token = server.relays.reserve(key);
     let expires = Instant::now() + Duration::from_secs(60);
-    server.allocations.insert(
+    server.insert_allocation(
         key,
         Allocation {
             socket: relay_socket,

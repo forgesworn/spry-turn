@@ -22,6 +22,10 @@ regressions. Process RSS excludes kernel socket memory.
 See [current measurements and limitations](docs/qualification-0.2.1.md)
 and the [historical UDP comparison](docs/benchmarks.md).
 
+The [portable relay comparison](docs/portable-performance.md) measures
+live access checks, stream memory and packet timing against 0.5.3. It
+includes the slower results and controls for variation on a busy host.
+
 The first target is a server running independently on a normal computer.
 Later, an Archy owner can install it and configure KithMoot to use their
 chosen TURN address and credentials. The software publisher operates no
