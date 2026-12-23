@@ -217,7 +217,7 @@ fn private_turn_declines_standalone_binding_without_a_mapped_address() {
             request.attr(TRANSPORT, &[17, 0, 0, 0]);
         }
         socket.send_to(&request.finish(None), target).unwrap();
-        drive_until(&mut server, |_| socket.peek_from(&mut [0; 1]).is_ok());
+        drive_until(&mut server, |_| socket.peek_from(&mut [0; 512]).is_ok());
         let mut bytes = [0; 512];
         let (size, source) = socket.recv_from(&mut bytes).unwrap();
         assert_eq!(source, target);
@@ -4278,7 +4278,7 @@ fn transaction_rng_produces_distinct_nonzero_data_indication_ids() {
     for seq in 0..4u8 {
         peer.send_to(&[seq; 16], relay_addr).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut peek = [0; 1];
+        let mut peek = [0; 16];
         loop {
             match server.allocations[&key].socket.peek_from(&mut peek) {
                 Ok(_) => break,
