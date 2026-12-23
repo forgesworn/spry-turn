@@ -37,6 +37,13 @@ deterministic pre-trusted pairing; owner claim codes, extra pairings and
 member vouching are refused. The normal standalone, private and supervised
 profiles retain their existing behaviour when the setting is absent.
 
+On this profile the client listeners decline standalone STUN Binding
+requests with a 403 error and no mapped address. A health check can verify
+that refusal. The node remains reachable for the TURN login exchange.
+Authorised clients obtain their mapped address during allocation and
+exchange ICE checks through the relay. Do not configure this listener
+as a separate STUN service.
+
 The desk uses the existing signed grant creation, device registration and
 grant removal paths. In this profile a device registration that adds keys
 also supplies `expiration`, taken from their keeper-signed grant. Batch

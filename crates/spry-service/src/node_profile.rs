@@ -131,6 +131,9 @@ impl Policy {
     pub fn bind(&self, mut config: spry_turn::turn::Config) -> std::io::Result<Server> {
         config.credential_authorizer = Some(self.authorizer());
         let mut server = Server::bind(config)?;
+        if self.keeper() {
+            server.disable_standalone_binding();
+        }
         server.watch_policy_changes(self.changed.clone());
         Ok(server)
     }

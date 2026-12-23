@@ -170,6 +170,34 @@ fn binding_response(client: &mut std::net::TcpStream, transaction: [u8; 12]) {
     assert_eq!(response.transaction, transaction);
 }
 
+#[test]
+fn private_turn_declines_standalone_binding_without_a_mapped_address() {
+    let (mut server, _, _) = batch_output_fixture(0);
+    server.disable_standalone_binding();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let target = server.local_addr().unwrap();
+    for (method, class, code) in [(BINDING, 4, 3), (ALLOCATE, 4, 1)] {
+        let transaction = [code; 12];
+        let mut request = Builder::new(method, 0, transaction);
+        if method == ALLOCATE {
+            request.attr(TRANSPORT, &[17, 0, 0, 0]);
+        }
+        socket.send_to(&request.finish(None), target).unwrap();
+        drive_until(&mut server, |_| socket.peek_from(&mut [0; 1]).is_ok());
+        let mut bytes = [0; 512];
+        let (size, source) = socket.recv_from(&mut bytes).unwrap();
+        assert_eq!(source, target);
+        let reply = Message::parse(&bytes[..size]).unwrap();
+        assert_eq!((reply.method, reply.class), (method, 3));
+        assert_eq!(reply.transaction, transaction);
+        assert_eq!(reply.attr(ERROR).unwrap()[..4], [0, 0, class, code]);
+        assert!(reply.attr(MAPPED).is_none());
+        assert!(reply.attr(0x0001).is_none());
+        assert!(server.allocations.is_empty());
+    }
+}
+
 fn batch_output_fixture(count: usize) -> (Server, Vec<std::net::TcpStream>, Vec<Token>) {
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);

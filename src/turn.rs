@@ -561,6 +561,7 @@ impl Connection {
 /// No room IDs, participant list, discovery, media keys or hosted defaults.
 pub struct Server {
     config: Config,
+    standalone_binding: bool,
     poll: Poll,
     events: Events,
     listener: UdpSocket,
@@ -913,6 +914,7 @@ impl Server {
             .map(|rate| Bucket::new(rate, rate, now));
         Ok(Self {
             config,
+            standalone_binding: true,
             poll,
             events: Events::with_capacity(1024),
             listener,
@@ -1092,6 +1094,13 @@ impl Server {
         {
             self.relays.contains_key(&token)
         }
+    }
+
+    /// Decline standalone STUN address lookups on every client listener.
+    /// Call before polling a private TURN server. Authenticated allocations
+    /// and the ICE checks carried inside them are unaffected.
+    pub fn disable_standalone_binding(&mut self) {
+        self.standalone_binding = false;
     }
 
     /// Opt a single relay into change-driven reclamation of idle logins.
@@ -1881,6 +1890,10 @@ impl Server {
             return;
         }
         if m.method == BINDING {
+            if !self.standalone_binding {
+                self.error(client, peer, &m, 403, None);
+                return;
+            }
             let mut b = Builder::new(BINDING, 2, m.transaction);
             b.address(MAPPED, peer);
             self.send_client(client, &b.finish(None));
