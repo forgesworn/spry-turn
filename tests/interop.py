@@ -915,6 +915,28 @@ class Interop(unittest.TestCase):
         f = Fixture(BINARY, loopback=False); self.addCleanup(f.close)
         c = Client(f); self.addCleanup(c.close); c.allocate()
         self.assertEqual(error_code(c.peer_request(8, ("127.0.0.1", 9999))[1]), 403)
+        self.assertEqual(error_code(c.peer_request(8, ("127.0.0.1", 0))[1]), 403)
+
+    def test_create_permission_ignores_port_zero_while_send_and_channel_require_port(self):
+        c = self.client(); relay = c.allocate(); p = self.peer(); peer = p.getsockname()
+        # RFC 5766 §9.1: CreatePermission ignores the port in XOR-PEER-ADDRESS.
+        self.assertEqual(c.peer_request(8, (peer[0], 0))[0], 0x108)
+        self.assertEqual(error_code(c.peer_request(9, (peer[0], 0), 0x4000)[1]), 403)
+        tid = secrets.token_bytes(12)
+        c.send(packet(6, [(PEER, peer_attr((peer[0], 0), tid)), (DATA, b"drop")],
+                      tid=tid, indication=True))
+        p.settimeout(0.1)
+        with self.assertRaises(socket.timeout): p.recvfrom(1024)
+        tid = secrets.token_bytes(12)
+        c.send(packet(6, [(PEER, peer_attr(peer, tid)), (DATA, b"outbound")],
+                      tid=tid, indication=True))
+        data, source = p.recvfrom(1024); self.assertEqual((data, source), (b"outbound", relay))
+        p.sendto(b"inbound", relay); typ, fields, resp_tid = parse(c.receive())
+        self.assertEqual(typ, 0x17); self.assertEqual(fields[DATA], b"inbound")
+        self.assertEqual(address(fields[PEER], resp_tid), peer)
+        # Private/multicast targets remain forbidden even with port 0.
+        for forbidden in (("10.0.0.1", 0), ("224.0.0.1", 0)):
+            self.assertEqual(error_code(c.peer_request(8, forbidden)[1]), 403)
 
 
 if __name__ == "__main__":

@@ -185,7 +185,7 @@ The same lifetime rules apply: one reader thread loops on `nextLine` until it
 returns an empty array, the person's Stop calls `stop`, and `free` follows
 once the reader has finished. Never use a handle after `free`.
 
-The shim is written by hand against the JNI function table (nine entries,
+The shim is written by hand against the JNI function table (ten entries,
 their indices checked against the NDK's `jni.h`), with no binding crate or
 generator, following ForgeSworn's ferrule decision. It never calls back into
 Java, so no class, method or field is looked up from native code.

@@ -22,6 +22,7 @@ use std::{
 const UDP: Token = Token(0);
 const TCP: Token = Token(1);
 const TLS: Token = Token(2);
+const WAKER: Token = Token(5);
 const MAX_PACKET: usize = 65_536;
 const HEADROOM: usize = 64;
 const MAX_QUEUE: usize = 131_072;
@@ -169,6 +170,14 @@ pub struct Config {
     pub tls: Option<(SocketAddr, Arc<rustls::ServerConfig>)>,
 }
 
+impl Config {
+    fn is_dynamic_peer_policy(&self, ip: IpAddr) -> bool {
+        self.local_peer_bridge
+            || ((self.relay_port_mappings.is_some() || !ip.is_loopback())
+                && (ip == self.relay_ip || Some(ip) == self.advertised_ip))
+    }
+}
+
 #[cfg(test)]
 mod policy_tests;
 
@@ -243,12 +252,45 @@ struct TransportCounters {
     verified_request_refusals: u64,
 }
 
+/// Non-cryptographic SplitMix64 PRNG seeded once from OS randomness for
+/// Data-indication STUN transaction IDs (RFCS 5766/8656 require uniqueness,
+/// not secrecy, on peer-to-client indications).
+struct TransactionRng {
+    state: u64,
+}
+
+impl TransactionRng {
+    fn new() -> io::Result<Self> {
+        let mut seed = [0u8; 8];
+        getrandom::fill(&mut seed).map_err(|_| io::Error::other("OS randomness unavailable"))?;
+        Ok(Self {
+            state: u64::from_le_bytes(seed),
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn transaction(&mut self) -> [u8; 12] {
+        let a = self.next_u64().to_le_bytes();
+        let b = (self.next_u64() as u32).to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3],
+        ]
+    }
+}
+
 /// Generation-tagged slots for internally assigned readiness tokens. Client
 /// addresses still use a keyed map; no untrusted input is used as a slot index.
 #[cfg(feature = "direct-index")]
 #[derive(Default)]
 struct RelaySlots {
-    entries: Vec<(Token, Option<Client>)>,
+    entries: Vec<(Token, Option<(Client, usize)>)>,
     free: Vec<usize>,
 }
 
@@ -266,8 +308,20 @@ impl RelaySlots {
             self.entries.push((Token((index + 1) << 2), None));
             index
         };
-        self.entries[index].1 = Some(client);
+        self.entries[index].1 = Some((client, usize::MAX));
         self.entries[index].0
+    }
+
+    fn attach(&mut self, token: Token, alloc_slot: usize) {
+        if let Some(index) = Self::index(token) {
+            if let Some(entry) = self.entries.get_mut(index) {
+                if entry.0 == Token(token.0 & !2) {
+                    if let Some((_, slot)) = &mut entry.1 {
+                        *slot = alloc_slot;
+                    }
+                }
+            }
+        }
     }
 
     fn index(token: Token) -> Option<usize> {
@@ -277,12 +331,21 @@ impl RelaySlots {
         ((token.0 & Self::MASK) >> 2).checked_sub(1)
     }
 
+    #[cfg(test)]
     fn get(&self, token: &Token) -> Option<&Client> {
         let slot = self.entries.get(Self::index(*token)?)?;
         if slot.0 != Token(token.0 & !2) {
             return None;
         }
-        slot.1.as_ref()
+        slot.1.as_ref().map(|(client, _)| client)
+    }
+
+    fn get_slot(&self, token: &Token) -> Option<(Client, usize)> {
+        let slot = self.entries.get(Self::index(*token)?)?;
+        if slot.0 != Token(token.0 & !2) {
+            return None;
+        }
+        slot.1
     }
 
     fn remove(&mut self, token: &Token) -> Option<Client> {
@@ -291,9 +354,247 @@ impl RelaySlots {
         if slot.0 != Token(token.0 & !2) {
             return None;
         }
-        let client = slot.1.take()?;
+        let (client, _) = slot.1.take()?;
         self.free.push(index);
         Some(client)
+    }
+}
+
+/// Generation-tagged connection slots whose tokens use low bits `0b11`,
+/// disjoint from listeners, waker, relay tokens (`...00`), and connected UDP
+/// tokens (`...10`).
+#[derive(Default)]
+struct ConnectionSlots {
+    entries: Vec<(Token, Option<Connection>)>,
+    free: Vec<usize>,
+    len: usize,
+}
+
+impl ConnectionSlots {
+    const BITS: usize = usize::BITS as usize / 2;
+    const MASK: usize = (1usize << Self::BITS) - 1;
+
+    fn reserve(&mut self) -> Token {
+        let index = if let Some(index) = self.free.pop() {
+            self.entries[index].0.0 = self.entries[index].0.0.wrapping_add(1usize << Self::BITS);
+            index
+        } else {
+            let index = self.entries.len();
+            self.entries.push((Token(((index + 1) << 2) | 3), None));
+            index
+        };
+        self.entries[index].0
+    }
+
+    fn cancel(&mut self, token: Token) {
+        if let Some(index) = Self::index(token) {
+            if let Some(slot) = self.entries.get_mut(index) {
+                if slot.0 == token && slot.1.is_none() {
+                    self.free.push(index);
+                }
+            }
+        }
+    }
+
+    fn fill(&mut self, token: Token, conn: Connection) {
+        let index = Self::index(token).expect("reserved connection slot");
+        let slot = &mut self.entries[index];
+        debug_assert!(slot.0 == token && slot.1.is_none());
+        slot.1 = Some(conn);
+        self.len += 1;
+    }
+
+    fn index(token: Token) -> Option<usize> {
+        if token.0 & 3 != 3 {
+            return None;
+        }
+        ((token.0 & Self::MASK) >> 2).checked_sub(1)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn contains_key(&self, token: &Token) -> bool {
+        self.get(token).is_some()
+    }
+
+    fn get(&self, token: &Token) -> Option<&Connection> {
+        let slot = self.entries.get(Self::index(*token)?)?;
+        if slot.0 != *token {
+            return None;
+        }
+        slot.1.as_ref()
+    }
+
+    fn get_mut(&mut self, token: &Token) -> Option<&mut Connection> {
+        let slot = self.entries.get_mut(Self::index(*token)?)?;
+        if slot.0 != *token {
+            return None;
+        }
+        slot.1.as_mut()
+    }
+
+    fn remove(&mut self, token: &Token) -> Option<Connection> {
+        let index = Self::index(*token)?;
+        let slot = self.entries.get_mut(index)?;
+        if slot.0 != *token {
+            return None;
+        }
+        let conn = slot.1.take()?;
+        self.len -= 1;
+        self.free.push(index);
+        Some(conn)
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &Token> {
+        self.entries
+            .iter()
+            .filter_map(|(token, conn)| conn.as_ref().map(|_| token))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Token, &Connection)> {
+        self.entries
+            .iter()
+            .filter_map(|(token, conn)| conn.as_ref().map(|conn| (token, conn)))
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Connection> {
+        self.entries.iter().filter_map(|(_, conn)| conn.as_ref())
+    }
+
+    #[cfg(test)]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Connection> {
+        self.entries
+            .iter_mut()
+            .filter_map(|(_, conn)| conn.as_mut())
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&Token> for ConnectionSlots {
+    type Output = Connection;
+
+    fn index(&self, token: &Token) -> &Self::Output {
+        self.get(token).expect("connection token present")
+    }
+}
+
+/// Slot-backed allocation table preserving fast client lookup while letting
+/// readiness dispatchers index directly by slot without hashing.
+#[derive(Default)]
+struct AllocationStore {
+    slots: Vec<Option<(Client, Allocation)>>,
+    free: Vec<usize>,
+    by_client: HashMap<Client, usize>,
+    len: usize,
+}
+
+impl AllocationStore {
+    fn insert_with_slot(
+        &mut self,
+        client: Client,
+        allocation: Allocation,
+    ) -> (usize, Option<Allocation>) {
+        if let Some(&slot) = self.by_client.get(&client) {
+            let old = self.slots[slot]
+                .replace((client, allocation))
+                .map(|(_, a)| a);
+            return (slot, old);
+        }
+        let slot = if let Some(slot) = self.free.pop() {
+            self.slots[slot] = Some((client, allocation));
+            slot
+        } else {
+            let slot = self.slots.len();
+            self.slots.push(Some((client, allocation)));
+            slot
+        };
+        self.by_client.insert(client, slot);
+        self.len += 1;
+        (slot, None)
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, client: Client, allocation: Allocation) -> Option<Allocation> {
+        self.insert_with_slot(client, allocation).1
+    }
+
+    fn remove(&mut self, client: &Client) -> Option<Allocation> {
+        let slot = self.by_client.remove(client)?;
+        let (_, allocation) = self.slots[slot].take()?;
+        self.len -= 1;
+        self.free.push(slot);
+        Some(allocation)
+    }
+
+    fn slot_of(&self, client: &Client) -> Option<usize> {
+        self.by_client.get(client).copied()
+    }
+
+    fn get_slot_for_mut(&mut self, slot: usize, client: Client) -> Option<&mut Allocation> {
+        let entry = self.slots.get_mut(slot)?.as_mut()?;
+        if entry.0 != client {
+            return None;
+        }
+        Some(&mut entry.1)
+    }
+
+    fn get(&self, client: &Client) -> Option<&Allocation> {
+        let slot = *self.by_client.get(client)?;
+        self.slots[slot].as_ref().map(|(_, allocation)| allocation)
+    }
+
+    fn get_mut(&mut self, client: &Client) -> Option<&mut Allocation> {
+        let slot = *self.by_client.get(client)?;
+        self.slots[slot].as_mut().map(|(_, allocation)| allocation)
+    }
+
+    fn contains_key(&self, client: &Client) -> bool {
+        self.by_client.contains_key(client)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Client, &Allocation)> {
+        self.slots.iter().filter_map(|entry| {
+            entry
+                .as_ref()
+                .map(|(client, allocation)| (client, allocation))
+        })
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Allocation> {
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|(_, allocation)| allocation))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Allocation> {
+        self.slots
+            .iter_mut()
+            .filter_map(|entry| entry.as_mut().map(|(_, allocation)| allocation))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&Client> for AllocationStore {
+    type Output = Allocation;
+
+    fn index(&self, client: &Client) -> &Self::Output {
+        self.get(client).expect("allocation client present")
     }
 }
 
@@ -305,6 +606,7 @@ struct Channel {
     number: u16,
     peer: SocketAddr,
     expires: Instant,
+    dynamic_policy: bool,
 }
 struct Allocation {
     socket: UdpSocket,
@@ -325,6 +627,13 @@ struct Allocation {
 
 enum StreamRead {
     Data,
+    Pending,
+    Closed,
+    Yielded,
+}
+
+enum ScratchRead {
+    Data(usize),
     Pending,
     Closed,
     Yielded,
@@ -357,6 +666,7 @@ impl StreamBudget {
 struct Connection {
     socket: TcpStream,
     peer: SocketAddr,
+    allocation: Option<usize>,
     input: Vec<u8>,
     input_offset: usize,
     output: Vec<u8>,
@@ -391,7 +701,12 @@ impl Connection {
         Ok(())
     }
 
+    #[cfg(test)]
     fn queue(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.queue_at(bytes, Instant::now())
+    }
+
+    fn queue_at(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
         if self.output.len() - self.written + bytes.len() > MAX_QUEUE {
             return Err(io::Error::other("stream output limit"));
         }
@@ -419,27 +734,22 @@ impl Connection {
             bytes
         };
         self.output.extend_from_slice(bytes);
-        self.last_active = Instant::now();
+        self.last_active = now;
         Ok(())
     }
 
-    fn read(&mut self, scratch: &mut [u8], budget: &mut StreamBudget) -> io::Result<StreamRead> {
-        // Leave the consumed prefix in place on a frame-budget yield; compact
-        // only when another read needs space, avoiding a copy per frame.
-        if self.input_offset == self.input.len() {
-            self.input.clear();
-        } else if self.input_offset != 0 {
-            self.input.drain(..self.input_offset);
-        }
-        self.input_offset = 0;
+    fn read_slice(
+        &mut self,
+        scratch: &mut [u8],
+        max_bytes: usize,
+        budget: &mut StreamBudget,
+        now: Instant,
+    ) -> io::Result<ScratchRead> {
         loop {
             if !budget.take_read() {
-                return Ok(StreamRead::Yielded);
+                return Ok(ScratchRead::Yielded);
             }
-            let capacity = MAX_QUEUE
-                .saturating_sub(self.input.len())
-                .min(scratch.len())
-                .min(budget.bytes);
+            let capacity = max_bytes.min(scratch.len()).min(budget.bytes);
             if capacity == 0 {
                 return Err(io::Error::other("stream input limit"));
             }
@@ -449,32 +759,31 @@ impl Connection {
                 // A prior TLS read can leave decoded records behind a yield.
                 // Drain them before waiting for another socket readiness edge.
                 match tls.reader().read(scratch) {
-                    Ok(0) => return Ok(StreamRead::Closed),
+                    Ok(0) => return Ok(ScratchRead::Closed),
                     Ok(n) => {
-                        self.input.extend_from_slice(&scratch[..n]);
                         budget.bytes -= n;
-                        self.last_active = Instant::now();
-                        return Ok(StreamRead::Data);
+                        self.last_active = now;
+                        return Ok(ScratchRead::Data(n));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
                 }
                 if !budget.take_read() {
-                    return Ok(StreamRead::Yielded);
+                    return Ok(ScratchRead::Yielded);
                 }
                 // Charge encrypted/control work too. A nonzero capacity keeps
                 // this bounded reader from turning an exhausted budget into EOF.
                 let mut socket = (&mut self.socket).take(capacity as u64);
                 match tls.read_tls(&mut socket) {
-                    Ok(0) => return Ok(StreamRead::Closed),
+                    Ok(0) => return Ok(ScratchRead::Closed),
                     Ok(n) => {
                         budget.bytes -= n;
                         tls.process_new_packets().map_err(io::Error::other)?;
-                        self.last_active = Instant::now();
+                        self.last_active = now;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(StreamRead::Pending);
+                        return Ok(ScratchRead::Pending);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
@@ -482,19 +791,49 @@ impl Connection {
                 continue;
             }
             match self.socket.read(scratch) {
-                Ok(0) => return Ok(StreamRead::Closed),
+                Ok(0) => return Ok(ScratchRead::Closed),
                 Ok(n) => {
-                    self.input.extend_from_slice(&scratch[..n]);
                     budget.bytes -= n;
-                    self.last_active = Instant::now();
-                    return Ok(StreamRead::Data);
+                    self.last_active = now;
+                    return Ok(ScratchRead::Data(n));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(StreamRead::Pending);
+                    return Ok(ScratchRead::Pending);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    #[cfg(all(test, feature = "tls"))]
+    fn read(&mut self, scratch: &mut [u8], budget: &mut StreamBudget) -> io::Result<StreamRead> {
+        self.read_at(scratch, budget, Instant::now())
+    }
+
+    fn read_at(
+        &mut self,
+        scratch: &mut [u8],
+        budget: &mut StreamBudget,
+        now: Instant,
+    ) -> io::Result<StreamRead> {
+        // Leave the consumed prefix in place on a frame-budget yield; compact
+        // only when another read needs space, avoiding a copy per frame.
+        if self.input_offset == self.input.len() {
+            self.input.clear();
+        } else if self.input_offset != 0 {
+            self.input.drain(..self.input_offset);
+        }
+        self.input_offset = 0;
+        let max_bytes = MAX_QUEUE.saturating_sub(self.input.len());
+        match self.read_slice(scratch, max_bytes, budget, now)? {
+            ScratchRead::Data(n) => {
+                self.input.extend_from_slice(&scratch[..n]);
+                Ok(StreamRead::Data)
+            }
+            ScratchRead::Pending => Ok(StreamRead::Pending),
+            ScratchRead::Closed => Ok(StreamRead::Closed),
+            ScratchRead::Yielded => Ok(StreamRead::Yielded),
         }
     }
 
@@ -557,18 +896,30 @@ impl Connection {
     }
 }
 
+/// Wakes a blocked [`Server::poll_once`] call immediately, for example on
+/// shutdown or a live policy or peer update.
+#[derive(Clone, Debug)]
+pub struct WakeHandle(Arc<mio::Waker>);
+
+impl WakeHandle {
+    pub fn wake(&self) -> io::Result<()> {
+        self.0.wake()
+    }
+}
+
 /// Embed this server and drive `poll_once`, or use the standalone executable.
 /// No room IDs, participant list, discovery, media keys or hosted defaults.
 pub struct Server {
     config: Config,
     standalone_binding: bool,
     poll: Poll,
+    waker: Arc<mio::Waker>,
     events: Events,
     listener: UdpSocket,
     tcp: TcpListener,
     #[cfg(feature = "tls")]
     tls_listener: Option<TcpListener>,
-    allocations: HashMap<Client, Allocation>,
+    allocations: AllocationStore,
     #[cfg(not(feature = "direct-index"))]
     relays: HashMap<Token, Client>,
     #[cfg(feature = "direct-index")]
@@ -580,12 +931,14 @@ pub struct Server {
     own_local_to_public: HashMap<u16, u16>,
     next_relay_mapping: usize,
     next_relay_port: u16,
-    connections: HashMap<Token, Connection>,
+    connections: ConnectionSlots,
     // Empty storage lent to one plain TCP peer receive dispatch at a time.
     tcp_return_output: Vec<u8>,
     pending_streams: VecDeque<Token>,
     pending_io: HashSet<Token>,
+    #[cfg(not(feature = "direct-index"))]
     next_token: usize,
+    rng: TransactionRng,
     nonces: auth::Nonces,
     /// Budget for address-verified sources; see `admit_request`.
     requests: Bucket,
@@ -772,8 +1125,8 @@ impl Server {
     }
 
     #[cfg(feature = "connected-udp")]
-    fn receive_client_socket(&mut self, token: Token, input: &mut [u8]) -> bool {
-        let Some(client) = self.relays.get(&token).copied() else {
+    fn receive_client_socket_at(&mut self, token: Token, input: &mut [u8], now: Instant) -> bool {
+        let Some((client, slot)) = self.relay_slot(token) else {
             return false;
         };
         let Client::Datagram(peer) = client else {
@@ -782,7 +1135,7 @@ impl Server {
         for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let Some(socket) = self
                 .allocations
-                .get_mut(&client)
+                .get_slot_for_mut(slot, client)
                 .and_then(|a| a.client_socket.as_mut())
             else {
                 return false;
@@ -792,7 +1145,11 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return false,
             };
-            self.receive(client, peer, &input[..n]);
+            if n != 0 && input[0] >> 6 == 1 {
+                self.forward_channel_slot(client, slot, &input[..n], now);
+            } else {
+                self.receive_at(client, peer, &input[..n], now);
+            }
         }
         true
     }
@@ -841,6 +1198,11 @@ impl Server {
         if config.max_allocations > (RelaySlots::MASK >> 2) - 1 {
             return Err(io::Error::other(
                 "allocation limit exceeds readiness slot capacity",
+            ));
+        }
+        if config.max_connections > (ConnectionSlots::MASK >> 2) - 1 {
+            return Err(io::Error::other(
+                "connection limit exceeds readiness slot capacity",
             ));
         }
         if config.secret.len() < 32
@@ -893,6 +1255,7 @@ impl Server {
             ));
         }
         let poll = Poll::new()?;
+        let waker = Arc::new(mio::Waker::new(poll.registry(), WAKER)?);
         let (mut listener, mut tcp) = Self::bind_listeners(config.listen)?;
         poll.registry()
             .register(&mut listener, UDP, Interest::READABLE)?;
@@ -916,12 +1279,13 @@ impl Server {
             config,
             standalone_binding: true,
             poll,
+            waker,
             events: Events::with_capacity(1024),
             listener,
             tcp,
             #[cfg(feature = "tls")]
             tls_listener,
-            allocations: HashMap::new(),
+            allocations: AllocationStore::default(),
             relays: Default::default(),
             relay_ports: HashSet::new(),
             advertised_relay_ports: HashSet::new(),
@@ -929,11 +1293,13 @@ impl Server {
             own_local_to_public: HashMap::new(),
             next_relay_mapping: 0,
             next_relay_port,
-            connections: HashMap::new(),
+            connections: ConnectionSlots::default(),
             tcp_return_output: Vec::new(),
             pending_streams: VecDeque::new(),
             pending_io: HashSet::new(),
-            next_token: 3,
+            #[cfg(not(feature = "direct-index"))]
+            next_token: 2,
+            rng: TransactionRng::new()?,
             nonces: auth::Nonces::new()
                 .map_err(|_| io::Error::other("OS randomness unavailable"))?,
             requests: Bucket::new(VERIFIED_REQUESTS_PER_SECOND, VERIFIED_REQUEST_BURST, now),
@@ -1076,13 +1442,29 @@ impl Server {
         self.relay_ports.iter().copied()
     }
 
+    #[cfg(not(feature = "direct-index"))]
     fn token(&mut self) -> Token {
-        #[cfg(not(feature = "direct-index"))]
-        let token = Token(self.next_token);
-        #[cfg(feature = "direct-index")]
-        let token = Token((self.next_token << 2) | 3);
+        let token = Token(self.next_token << 2);
         self.next_token += 1;
         token
+    }
+
+    fn relay_slot(&self, token: Token) -> Option<(Client, usize)> {
+        #[cfg(feature = "direct-index")]
+        {
+            let (client, slot) = self.relays.get_slot(&token)?;
+            if slot != usize::MAX {
+                Some((client, slot))
+            } else {
+                self.allocations.slot_of(&client).map(|slot| (client, slot))
+            }
+        }
+        #[cfg(not(feature = "direct-index"))]
+        {
+            let client = *self.relays.get(&token)?;
+            let slot = self.allocations.slot_of(&client)?;
+            Some((client, slot))
+        }
     }
 
     fn is_relay(&self, token: Token) -> bool {
@@ -1092,8 +1474,13 @@ impl Server {
         }
         #[cfg(not(feature = "direct-index"))]
         {
-            self.relays.contains_key(&token)
+            token.0 & 3 == 0 && self.relays.contains_key(&token)
         }
+    }
+
+    /// Handle that wakes a blocked [`Server::poll_once`] call immediately.
+    pub fn waker(&self) -> WakeHandle {
+        WakeHandle(self.waker.clone())
     }
 
     /// Decline standalone STUN address lookups on every client listener.
@@ -1120,20 +1507,35 @@ impl Server {
             flag.load(Ordering::Acquire) && flag.swap(false, Ordering::AcqRel)
         }) || now >= self.policy_at
         {
-            self.revoke_unauthorised();
+            self.revoke_unauthorised(now);
         }
     }
 
     pub fn poll_once(&mut self, timeout: Duration) -> io::Result<()> {
+        let has_state = !self.allocations.is_empty() || !self.connections.is_empty();
+        let need_pre_now = has_state
+            || (self.config.credential_authorizer.is_some() && !self.allocations.is_empty());
+        let pre_now = need_pre_now.then(Instant::now);
         let timeout = if self.config.credential_authorizer.is_some() {
-            self.check_policy(Instant::now());
-            timeout.min(self.policy_at.saturating_duration_since(Instant::now()))
+            if let Some(now) = pre_now.filter(|_| !self.allocations.is_empty()) {
+                self.check_policy(now);
+                timeout.min(self.policy_at.saturating_duration_since(now))
+            } else {
+                if let Some(flag) = &self.policy_changed {
+                    flag.swap(false, Ordering::AcqRel);
+                }
+                timeout
+            }
         } else {
             timeout
         };
         let mut events = std::mem::replace(&mut self.events, Events::with_capacity(0));
         let wait = if self.pending_streams.is_empty() && self.pending_io.is_empty() {
-            timeout.min(self.sweep_at.saturating_duration_since(Instant::now()))
+            if let Some(now) = pre_now.filter(|_| has_state) {
+                timeout.min(self.sweep_at.saturating_duration_since(now))
+            } else {
+                timeout
+            }
         } else {
             Duration::ZERO
         };
@@ -1145,10 +1547,11 @@ impl Server {
                 Err(e)
             };
         }
+        let now = Instant::now();
         // A policy update can arrive while the poll is blocked. Reclaim
         // revoked streams before servicing their writable events.
-        if self.policy_changed.is_some() {
-            self.check_policy(Instant::now());
+        if self.policy_changed.is_some() && !self.allocations.is_empty() {
+            self.check_policy(now);
         }
         let mut input = std::mem::take(&mut self.input);
         // Mio need not send a second edge after a partial drain. Resume a
@@ -1156,13 +1559,13 @@ impl Server {
         // Stale generation-tagged tokens disappear on their next dispatch.
         if !self.pending_io.is_empty() {
             let mut pending = std::mem::take(&mut self.pending_io);
-            pending.retain(|&token| self.dispatch_io(token, &mut input));
+            pending.retain(|&token| self.dispatch_io(token, &mut input, now));
             self.pending_io = pending;
         }
         for event in &events {
             let token = event.token();
             if (self.pending_io.is_empty() || !self.pending_io.contains(&token))
-                && self.dispatch_io(token, &mut input)
+                && self.dispatch_io(token, &mut input, now)
             {
                 self.pending_io.insert(token);
             }
@@ -1177,22 +1580,27 @@ impl Server {
             if let Some(conn) = self.connections.get_mut(&token) {
                 conn.queued = false;
             }
-            self.stream(token, &mut input);
+            self.stream_at(token, &mut input, now);
         }
         self.input = input;
         self.events = events;
-        if Instant::now() >= self.sweep_at {
-            self.sweep();
+        if (!self.allocations.is_empty() || !self.connections.is_empty()) && now >= self.sweep_at {
+            self.sweep_at(now);
         }
         Ok(())
     }
 
     /// True means the socket used its turn before reaching WouldBlock.
-    fn dispatch_io(&mut self, token: Token, input: &mut [u8]) -> bool {
+    fn dispatch_io(&mut self, token: Token, input: &mut [u8], now: Instant) -> bool {
+        if token == WAKER {
+            return false;
+        }
         if token == UDP {
             for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
                 match self.listener.recv_from(input) {
-                    Ok((n, peer)) => self.receive(Client::Datagram(peer), peer, &input[..n]),
+                    Ok((n, peer)) => {
+                        self.receive_at(Client::Datagram(peer), peer, &input[..n], now)
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return false,
                 }
@@ -1200,20 +1608,26 @@ impl Server {
             return true;
         }
         if token == TCP || token == TLS {
-            return self.accept(token);
+            return self.accept(token, now);
         }
         if self.is_relay(token) {
-            return self.receive_peer(token, input);
+            return self.receive_peer_at(token, input, now);
         }
         #[cfg(feature = "connected-udp")]
         if token.0 & 3 == 2 {
-            return self.receive_client_socket(token, input);
+            return self.receive_client_socket_at(token, input, now);
         }
         self.queue_stream(token);
         false
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn send_client(&mut self, client: Client, bytes: &[u8]) {
+        self.send_client_at(client, bytes, Instant::now());
+    }
+
+    fn send_client_at(&mut self, client: Client, bytes: &[u8], now: Instant) {
         // Check the externally observable teardown boundary in unit tests,
         // before any success bytes can reach a concurrently running client.
         #[cfg(test)]
@@ -1227,22 +1641,27 @@ impl Server {
                 "zero-lifetime success must follow allocation/socket teardown"
             );
         }
-        self.send_client_packet(client, bytes, false);
+        self.send_client_packet_at(client, bytes, false, now);
     }
 
-    /// Returns whether the whole packet was accepted. UDP relay overload drops
-    /// the new packet; it must not truncate queued stream frames or allocations.
-    fn send_client_packet(&mut self, client: Client, bytes: &[u8], relay_payload: bool) -> bool {
-        self.send_client_packet_inner(client, bytes, relay_payload, false, false)
+    fn send_client_packet_at(
+        &mut self,
+        client: Client,
+        bytes: &[u8],
+        relay_payload: bool,
+        now: Instant,
+    ) -> bool {
+        self.send_client_packet_inner_at(client, bytes, relay_payload, false, false, now)
     }
 
-    fn send_client_packet_inner(
+    fn send_client_packet_inner_at(
         &mut self,
         client: Client,
         bytes: &[u8],
         relay_payload: bool,
         defer_tcp_return: bool,
         reuse_large_empty_output: bool,
+        now: Instant,
     ) -> bool {
         match client {
             Client::Datagram(peer) => {
@@ -1298,30 +1717,84 @@ impl Server {
                     self.stats.dropped_packets += 1;
                     return false;
                 }
+                let plain_tcp = {
+                    #[cfg(feature = "tls")]
+                    {
+                        conn.tls.is_none()
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    {
+                        true
+                    }
+                };
+                // Immediate plain TCP write when nothing is pending avoids copying
+                // or growing connection buffers when the kernel accepts the write.
+                let mut to_queue = bytes;
+                let mut already_blocked = false;
+                if plain_tcp
+                    && !defer_tcp_return
+                    && conn.output.is_empty()
+                    && conn.written == 0
+                    && bytes.len() <= MAX_QUEUE
+                {
+                    loop {
+                        match conn.socket.write(to_queue) {
+                            Ok(n) if n == to_queue.len() => {
+                                conn.last_active = now;
+                                if conn
+                                    .update_interest(self.poll.registry(), token, false)
+                                    .is_err()
+                                {
+                                    self.fail_stream(token);
+                                    if relay_payload {
+                                        self.stats.dropped_packets += 1;
+                                    }
+                                    return false;
+                                }
+                                return true;
+                            }
+                            Ok(0) => {
+                                already_blocked = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                to_queue = &to_queue[n..];
+                                conn.last_active = now;
+                                already_blocked = true;
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                already_blocked = true;
+                                break;
+                            }
+                            Err(_) => {
+                                self.fail_stream(token);
+                                if relay_payload {
+                                    self.stats.dropped_packets += 1;
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                }
                 // A singleton larger than the connection's current buffer
                 // can use shared storage without retaining the growth.
                 let lent_output = relay_payload
                     && reuse_large_empty_output
-                    && bytes.len() > conn.output.capacity()
+                    && to_queue.len() > conn.output.capacity()
                     && conn.output.is_empty()
                     && conn.written == 0
-                    && {
-                        #[cfg(feature = "tls")]
-                        {
-                            conn.tls.is_none()
-                        }
-                        #[cfg(not(feature = "tls"))]
-                        {
-                            true
-                        }
-                    };
+                    && plain_tcp;
                 if lent_output {
                     debug_assert!(self.tcp_return_output.is_empty());
                     std::mem::swap(&mut conn.output, &mut self.tcp_return_output);
                 }
-                let result = conn.queue(bytes).and_then(|()| {
+                let result = conn.queue_at(to_queue, now).and_then(|()| {
                     if defer_tcp_return {
                         Ok(false)
+                    } else if already_blocked {
+                        Ok(!conn.output.is_empty())
                     } else {
                         conn.flush()
                     }
@@ -1382,7 +1855,7 @@ impl Server {
             >= cap
     }
 
-    fn accept(&mut self, listener: Token) -> bool {
+    fn accept(&mut self, listener: Token, now: Instant) -> bool {
         for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let accepted = if listener == TCP {
                 self.tcp.accept()
@@ -1412,18 +1885,6 @@ impl Server {
                 self.transport.refused_streams = self.transport.refused_streams.saturating_add(1);
                 continue;
             }
-            let token = self.token();
-            if socket.set_nodelay(true).is_err()
-                || self
-                    .poll
-                    .registry()
-                    .register(&mut socket, token, Interest::READABLE)
-                    .is_err()
-            {
-                self.transport.stream_errors = self.transport.stream_errors.saturating_add(1);
-                continue;
-            }
-            let now = Instant::now();
             #[cfg(feature = "tls")]
             let tls = if listener == TLS {
                 let Some((_, config)) = &self.config.tls else {
@@ -1443,11 +1904,24 @@ impl Server {
             } else {
                 None
             };
-            self.connections.insert(
+            let token = self.connections.reserve();
+            if socket.set_nodelay(true).is_err()
+                || self
+                    .poll
+                    .registry()
+                    .register(&mut socket, token, Interest::READABLE)
+                    .is_err()
+            {
+                self.connections.cancel(token);
+                self.transport.stream_errors = self.transport.stream_errors.saturating_add(1);
+                continue;
+            }
+            self.connections.fill(
                 token,
                 Connection {
                     socket,
                     peer,
+                    allocation: None,
                     // Idle clients need no application buffers. Grow on
                     // demand, retaining the same per-stream queue limits.
                     input: Vec::new(),
@@ -1476,7 +1950,12 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     fn stream(&mut self, token: Token, scratch: &mut [u8]) {
+        self.stream_at(token, scratch, Instant::now());
+    }
+
+    fn stream_at(&mut self, token: Token, scratch: &mut [u8], now: Instant) {
         let mut budget = StreamBudget::new();
         let mut yielded = false;
         loop {
@@ -1484,6 +1963,85 @@ impl Server {
                 return;
             };
             let peer = conn.peer;
+            let mut alloc_slot = conn.allocation;
+            // Aligned empty-buffer fast path: parse complete frames directly
+            // from scratch without copying or allocating conn.input.
+            if conn.input_offset == conn.input.len() {
+                conn.input.clear();
+                conn.input_offset = 0;
+                if budget.frames == 0 {
+                    yielded = true;
+                    break;
+                }
+                let n = match conn.read_slice(scratch, MAX_QUEUE, &mut budget, now) {
+                    Ok(ScratchRead::Data(n)) => n,
+                    Ok(ScratchRead::Pending) => break,
+                    Ok(ScratchRead::Yielded) => {
+                        yielded = true;
+                        break;
+                    }
+                    Ok(ScratchRead::Closed) => {
+                        self.close(token);
+                        return;
+                    }
+                    Err(_) => {
+                        self.fail_stream(token);
+                        return;
+                    }
+                };
+                let mut used = 0;
+                let mut invalid = false;
+                while budget.frames != 0 {
+                    let Some(len) = wire::frame_len(&scratch[used..n]) else {
+                        break;
+                    };
+                    if len == 0 || len > MAX_PACKET {
+                        invalid = true;
+                        break;
+                    }
+                    if n - used < len {
+                        break;
+                    }
+                    let frame = &scratch[used..used + len];
+                    if frame[0] >> 6 == 1 {
+                        if let Some(slot) = alloc_slot {
+                            self.forward_channel_slot(Client::Stream(token), slot, frame, now);
+                        } else {
+                            self.receive_at(Client::Stream(token), peer, frame, now);
+                        }
+                    } else {
+                        self.receive_at(Client::Stream(token), peer, frame, now);
+                        alloc_slot = self.connections.get(&token).and_then(|c| c.allocation);
+                    }
+                    used += len;
+                    budget.frames -= 1;
+                    if !self.connections.contains_key(&token) {
+                        return;
+                    }
+                }
+                if invalid {
+                    self.fail_stream(token);
+                    return;
+                }
+                if used < n {
+                    if let Some(conn) = self.connections.get_mut(&token) {
+                        if budget.frames == 0 {
+                            conn.input.extend_from_slice(&scratch[..n]);
+                            conn.input_offset = used;
+                            yielded = true;
+                            break;
+                        }
+                        conn.input.extend_from_slice(&scratch[used..n]);
+                        conn.input_offset = 0;
+                    }
+                    continue;
+                }
+                if budget.frames == 0 {
+                    yielded = true;
+                    break;
+                }
+                continue;
+            }
             let bytes = std::mem::take(&mut conn.input);
             let mut used = conn.input_offset;
             let mut invalid = false;
@@ -1498,7 +2056,17 @@ impl Server {
                 if bytes.len() - used < len {
                     break;
                 }
-                self.receive(Client::Stream(token), peer, &bytes[used..used + len]);
+                let frame = &bytes[used..used + len];
+                if frame[0] >> 6 == 1 {
+                    if let Some(slot) = alloc_slot {
+                        self.forward_channel_slot(Client::Stream(token), slot, frame, now);
+                    } else {
+                        self.receive_at(Client::Stream(token), peer, frame, now);
+                    }
+                } else {
+                    self.receive_at(Client::Stream(token), peer, frame, now);
+                    alloc_slot = self.connections.get(&token).and_then(|c| c.allocation);
+                }
                 used += len;
                 budget.frames -= 1;
                 if !self.connections.contains_key(&token) {
@@ -1516,7 +2084,7 @@ impl Server {
                     yielded = true;
                     break;
                 }
-                match conn.read(scratch, &mut budget) {
+                match conn.read_at(scratch, &mut budget, now) {
                     Ok(StreamRead::Data) => (),
                     Ok(StreamRead::Pending) => break,
                     Ok(StreamRead::Yielded) => {
@@ -1563,14 +2131,29 @@ impl Server {
     }
 
     fn insert_allocation(&mut self, client: Client, allocation: Allocation) {
-        let old = self.allocations.insert(client, allocation);
+        let token = allocation.token;
+        let (slot, old) = self.allocations.insert_with_slot(client, allocation);
         debug_assert!(old.is_none());
+        #[cfg(feature = "direct-index")]
+        self.relays.attach(token, slot);
+        #[cfg(not(feature = "direct-index"))]
+        let _ = token;
+        if let Client::Stream(conn_token) = client {
+            if let Some(conn) = self.connections.get_mut(&conn_token) {
+                conn.allocation = Some(slot);
+            }
+        }
         if matches!(client, Client::Datagram(_)) {
             self.transport.udp_allocations += 1;
         }
     }
 
     fn remove_allocation(&mut self, client: Client) {
+        if let Client::Stream(conn_token) = client {
+            if let Some(conn) = self.connections.get_mut(&conn_token) {
+                conn.allocation = None;
+            }
+        }
         if let Some(mut allocation) = self.allocations.remove(&client) {
             if matches!(client, Client::Datagram(_)) {
                 self.transport.udp_allocations -= 1;
@@ -1594,8 +2177,8 @@ impl Server {
     /// Drop allocations whose live grant ended, without rotating a shared
     /// secret or interrupting other rooms. Every payload path also checks the
     /// policy, so a continuously readable socket cannot postpone revocation.
-    fn revoke_unauthorised(&mut self) {
-        self.policy_at = Instant::now() + Duration::from_millis(50);
+    fn revoke_unauthorised(&mut self, now: Instant) {
+        self.policy_at = now + Duration::from_millis(50);
         let Some(authorizer) = &self.config.credential_authorizer else {
             return;
         };
@@ -1625,8 +2208,12 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     fn sweep(&mut self) {
-        let now = Instant::now();
+        self.sweep_at(Instant::now());
+    }
+
+    fn sweep_at(&mut self, now: Instant) {
         self.expire_allocations(now);
         for a in self.allocations.values_mut() {
             a.permissions.retain(|p| p.expires > now);
@@ -1636,7 +2223,7 @@ impl Server {
             .connections
             .iter()
             .filter_map(|(t, c)| {
-                let active = self.allocations.contains_key(&Client::Stream(*t));
+                let active = c.allocation.is_some();
                 ((!active && now.duration_since(c.created) > Duration::from_secs(15))
                     || now.duration_since(c.last_active) > Duration::from_secs(600))
                 .then_some(*t)
@@ -1650,13 +2237,14 @@ impl Server {
 }
 
 impl Server {
-    fn error(
+    fn error_at(
         &mut self,
         client: Client,
         peer: SocketAddr,
         message: &Message<'_>,
         code: u16,
         key: Option<&[u8]>,
+        now: Instant,
     ) {
         let mut b = Builder::new(message.method, 3, message.transaction);
         let text = match code {
@@ -1685,17 +2273,18 @@ impl Server {
                     .as_bytes(),
             );
         }
-        self.send_client(client, &b.finish(key));
+        self.send_client_at(client, &b.finish(key), now);
     }
 
-    fn authenticate(
+    fn authenticate_at(
         &mut self,
         client: Client,
         peer: SocketAddr,
         m: &Message<'_>,
+        now: Instant,
     ) -> Option<(String, [u8; 16])> {
         let Some(username) = m.attr(USERNAME).and_then(|b| std::str::from_utf8(b).ok()) else {
-            self.error(client, peer, m, 401, None);
+            self.error_at(client, peer, m, 401, None, now);
             return None;
         };
         if m.attr(REALM) != Some(self.config.realm.as_bytes())
@@ -1706,20 +2295,20 @@ impl Server {
                 .as_ref()
                 .is_some_and(|allow| !allow(username))
         {
-            self.error(client, peer, m, 401, None);
+            self.error_at(client, peer, m, 401, None, now);
             return None;
         }
         let password = auth::credential(&self.config.secret, username);
         let key = auth::key(username, &self.config.realm, &password);
         if !m.verify(&key) {
-            self.error(client, peer, m, 401, None);
+            self.error_at(client, peer, m, 401, None, now);
             return None;
         }
         if !m.attr(NONCE).is_some_and(|nonce| {
             self.nonces
                 .valid(nonce, unix_time(), peer.ip(), &self.config.realm)
         }) {
-            self.error(client, peer, m, 438, Some(&key));
+            self.error_at(client, peer, m, 438, Some(&key), now);
             return None;
         }
         if self
@@ -1727,7 +2316,7 @@ impl Server {
             .get(&client)
             .is_some_and(|a| a.username != username)
         {
-            self.error(client, peer, m, 441, Some(&key));
+            self.error_at(client, peer, m, 441, Some(&key), now);
             return None;
         }
         Some((username.to_owned(), key))
@@ -1823,15 +2412,71 @@ impl Server {
         }
     }
 
+    fn forward_channel_slot(&mut self, client: Client, slot: usize, bytes: &[u8], now: Instant) {
+        if self.config.credential_authorizer.is_some() && now >= self.policy_at {
+            self.revoke_unauthorised(now);
+        }
+        let Some((number, data)) = wire::channel(bytes) else {
+            return;
+        };
+        let Some(a) = self.allocations.get_slot_for_mut(slot, client).filter(|a| {
+            a.expires > now
+                && self
+                    .config
+                    .credential_authorizer
+                    .as_ref()
+                    .is_none_or(|allow| allow(&a.username))
+        }) else {
+            return;
+        };
+        let Some(channel) = a
+            .channels
+            .iter()
+            .find(|c| c.number == number && c.expires > now)
+        else {
+            return;
+        };
+        if channel.dynamic_policy
+            && !Self::allowed_peer(
+                &self.config,
+                &self.relay_ports,
+                &self.advertised_relay_ports,
+                channel.peer,
+            )
+        {
+            self.stats.dropped_packets += 1;
+            return;
+        }
+        if !a
+            .permissions
+            .iter()
+            .any(|p| p.ip == channel.peer.ip() && p.expires > now)
+            || !Self::within_budget(&mut a.bandwidth, &mut self.aggregate, data.len(), now)
+        {
+            self.stats.dropped_packets += 1;
+            return;
+        }
+        let target = Self::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
+        if a.socket.send_to(data, target).is_ok() {
+            self.forwarded(client, data.len());
+        } else {
+            self.stats.dropped_packets += 1;
+        }
+    }
+
+    #[cfg(test)]
     fn receive(&mut self, client: Client, peer: SocketAddr, bytes: &[u8]) {
-        if self.config.credential_authorizer.is_some() && Instant::now() >= self.policy_at {
-            self.revoke_unauthorised();
+        self.receive_at(client, peer, bytes, Instant::now());
+    }
+
+    fn receive_at(&mut self, client: Client, peer: SocketAddr, bytes: &[u8], now: Instant) {
+        if self.config.credential_authorizer.is_some() && now >= self.policy_at {
+            self.revoke_unauthorised(now);
         }
         if bytes.first().is_some_and(|b| b >> 6 == 1) {
             let Some((number, data)) = wire::channel(bytes) else {
                 return;
             };
-            let now = Instant::now();
             let Some(a) = self.allocations.get_mut(&client).filter(|a| {
                 a.expires > now
                     && self
@@ -1849,12 +2494,14 @@ impl Server {
             else {
                 return;
             };
-            if !Self::allowed_peer(
-                &self.config,
-                &self.relay_ports,
-                &self.advertised_relay_ports,
-                channel.peer,
-            ) {
+            if channel.dynamic_policy
+                && !Self::allowed_peer(
+                    &self.config,
+                    &self.relay_ports,
+                    &self.advertised_relay_ports,
+                    channel.peer,
+                )
+            {
                 self.stats.dropped_packets += 1;
                 return;
             }
@@ -1880,26 +2527,26 @@ impl Server {
             return;
         };
         if m.class == 1 && m.method == SEND {
-            self.send_indication(client, &m);
+            self.send_indication_at(client, &m, now);
             return;
         }
         if m.class != 0 {
             return;
         }
-        if !self.admit_request(client, peer, &m, Instant::now(), unix_time) {
+        if !self.admit_request(client, peer, &m, now, unix_time) {
             return;
         }
         if m.method == BINDING {
             if !self.standalone_binding {
-                self.error(client, peer, &m, 403, None);
+                self.error_at(client, peer, &m, 403, None, now);
                 return;
             }
             let mut b = Builder::new(BINDING, 2, m.transaction);
             b.address(MAPPED, peer);
-            self.send_client(client, &b.finish(None));
+            self.send_client_at(client, &b.finish(None), now);
             return;
         }
-        let Some((username, key)) = self.authenticate(client, peer, &m) else {
+        let Some((username, key)) = self.authenticate_at(client, peer, &m, now) else {
             return;
         };
         let mut unknown: Vec<u16> = Vec::new();
@@ -1928,62 +2575,63 @@ impl Server {
             error.extend_from_slice(b"Unknown Attribute");
             let unknown: Vec<u8> = unknown.iter().flat_map(|t| t.to_be_bytes()).collect();
             b.attr(ERROR, &error).attr(UNKNOWN, &unknown);
-            self.send_client(client, &b.finish(Some(&key)));
+            self.send_client_at(client, &b.finish(Some(&key)), now);
             return;
         }
         match m.method {
-            ALLOCATE => self.allocate(client, peer, &m, username, key),
+            ALLOCATE => self.allocate_at(client, peer, &m, username, key, now),
             REFRESH | PERMISSION | CHANNEL_BIND => {
                 if self
                     .allocations
                     .get(&client)
-                    .is_none_or(|a| a.expires <= Instant::now())
+                    .is_none_or(|a| a.expires <= now)
                 {
                     self.remove_allocation(client);
-                    self.error(client, peer, &m, 437, Some(&key));
+                    self.error_at(client, peer, &m, 437, Some(&key), now);
                     return;
                 }
                 match m.method {
-                    REFRESH => self.refresh(client, peer, &m, key),
-                    PERMISSION => self.permission(client, peer, &m, key),
-                    _ => self.channel_bind(client, peer, &m, key),
+                    REFRESH => self.refresh_at(client, peer, &m, key, now),
+                    PERMISSION => self.permission_at(client, peer, &m, key, now),
+                    _ => self.channel_bind_at(client, peer, &m, key, now),
                 }
             }
-            _ => self.error(client, peer, &m, 400, Some(&key)),
+            _ => self.error_at(client, peer, &m, 400, Some(&key), now),
         }
     }
 
-    fn allocate(
+    fn allocate_at(
         &mut self,
         client: Client,
         peer: SocketAddr,
         m: &Message<'_>,
         username: String,
         key: [u8; 16],
+        now: Instant,
     ) {
         if self
             .allocations
             .get(&client)
-            .is_some_and(|a| a.expires <= Instant::now())
+            .is_some_and(|a| a.expires <= now)
         {
             self.remove_allocation(client);
         }
         if let Some(a) = self.allocations.get(&client) {
             if a.transaction == m.transaction {
-                self.allocated(client, peer, m, &key);
+                self.allocated_at(client, peer, m, &key, now);
             } else {
-                self.error(client, peer, m, 437, Some(&key));
+                self.error_at(client, peer, m, 437, Some(&key), now);
             }
             return;
         }
         match m.attr(TRANSPORT) {
             Some([17, _, _, _]) => (),
             Some([_, _, _, _]) => {
-                self.error(client, peer, m, 442, Some(&key));
+                self.error_at(client, peer, m, 442, Some(&key), now);
                 return;
             }
             _ => {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             }
         }
@@ -1991,21 +2639,21 @@ impl Server {
             None => 1,
             Some([family @ (1 | 2), _, _, _]) => *family,
             _ => {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             }
         };
         if (family == 1) != self.config.relay_ip.is_ipv4() {
-            self.error(client, peer, m, 440, Some(&key));
+            self.error_at(client, peer, m, 440, Some(&key), now);
             return;
         }
         // Timer sweeps are periodic. An authenticated replacement must not
         // lose quota or a bounded relay port to a lease that already ended.
-        self.expire_allocations(Instant::now());
+        self.expire_allocations(now);
         if self.allocations.len() >= self.config.max_allocations {
             self.transport.allocation_quota_refusals =
                 self.transport.allocation_quota_refusals.saturating_add(1);
-            self.error(client, peer, m, 486, Some(&key));
+            self.error_at(client, peer, m, 486, Some(&key), now);
             return;
         }
         if self
@@ -2017,14 +2665,14 @@ impl Server {
         {
             self.transport.user_quota_refusals =
                 self.transport.user_quota_refusals.saturating_add(1);
-            self.error(client, peer, m, 486, Some(&key));
+            self.error_at(client, peer, m, 486, Some(&key), now);
             return;
         }
         let socket = self.bind_relay_socket();
         let Ok(mut socket) = socket else {
             self.transport.relay_bind_failures =
                 self.transport.relay_bind_failures.saturating_add(1);
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         };
         #[cfg(not(feature = "direct-index"))]
@@ -2040,7 +2688,7 @@ impl Server {
         let Ok(bound_address) = address else {
             #[cfg(feature = "direct-index")]
             self.relays.remove(&token);
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         };
         let mut advertised_address = bound_address;
@@ -2055,7 +2703,6 @@ impl Server {
                 .expect("bound mapped port");
             advertised_address.set_port(mapping.advertised_port);
         }
-        let now = Instant::now();
         let lifetime = credential_lifetime(
             &username,
             m.number(LIFETIME)
@@ -2104,7 +2751,7 @@ impl Server {
         }
         #[cfg(not(feature = "direct-index"))]
         self.relays.insert(token, client);
-        self.allocated(client, peer, m, &key);
+        self.allocated_at(client, peer, m, &key, now);
     }
 
     fn bind_relay_socket(&mut self) -> io::Result<UdpSocket> {
@@ -2149,41 +2796,54 @@ impl Server {
         ))
     }
 
-    fn allocated(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: &[u8]) {
+    fn allocated_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: &[u8],
+        now: Instant,
+    ) {
         let Some(a) = self.allocations.get(&client) else {
             return;
         };
-        let lifetime = a
-            .expires
-            .saturating_duration_since(Instant::now())
+        let remaining = a.expires.saturating_duration_since(now);
+        let lifetime = remaining
             .as_secs()
-            .saturating_add(1)
+            .saturating_add(u64::from(remaining.subsec_nanos() != 0))
             .min(3600) as u32;
         let mut b = Builder::new(ALLOCATE, 2, m.transaction);
         b.address(RELAYED, a.advertised_address)
             .address(MAPPED, peer)
             .number(LIFETIME, lifetime)
             .attr(SOFTWARE, b"spry-turn");
-        self.send_client(client, &b.finish(Some(key)));
+        self.send_client_at(client, &b.finish(Some(key)), now);
     }
 
-    fn refresh(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: [u8; 16]) {
+    fn refresh_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: [u8; 16],
+        now: Instant,
+    ) {
         let a = self
             .allocations
             .get_mut(&client)
             .expect("checked allocation");
         if let Some(family) = m.attr(FAMILY) {
             if family.len() != 4 {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             }
             if (family[0] == 1) != a.advertised_address.is_ipv4() {
-                self.error(client, peer, m, 443, Some(&key));
+                self.error_at(client, peer, m, 443, Some(&key), now);
                 return;
             }
         }
         if m.attr(LIFETIME).is_some() && m.number(LIFETIME).is_none() {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
         let duration = credential_lifetime(
@@ -2193,7 +2853,7 @@ impl Server {
                 .min(self.config.max_allocation_lifetime),
             SystemTime::now(),
         );
-        a.expires = Instant::now() + duration;
+        a.expires = now + duration;
         let lifetime = duration
             .as_secs()
             .saturating_add(u64::from(duration.subsec_nanos() != 0)) as u32;
@@ -2207,11 +2867,20 @@ impl Server {
             // concrete client-facing endpoint as the removed UDP socket.
             self.remove_allocation(client);
         }
-        self.send_client(client, &b.finish(Some(&key)));
+        self.send_client_at(client, &b.finish(Some(&key)), now);
     }
 
     fn peer_allowed(&self, address: SocketAddr) -> bool {
         Self::allowed_peer(
+            &self.config,
+            &self.relay_ports,
+            &self.advertised_relay_ports,
+            address,
+        )
+    }
+
+    fn permission_allowed(&self, address: SocketAddr) -> bool {
+        Self::allowed_permission(
             &self.config,
             &self.relay_ports,
             &self.advertised_relay_ports,
@@ -2266,6 +2935,103 @@ impl Server {
         }
     }
 
+    fn allowed_external_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v) => {
+                let [a, b, c, _] = v.octets();
+                !(v.is_private()
+                    || v.is_link_local()
+                    || v.is_broadcast()
+                    || v.is_documentation()
+                    || a == 0
+                    || a >= 224
+                    || (a == 100 && (64..=127).contains(&b))
+                    || (a == 198 && (b == 18 || b == 19))
+                    || (a == 192 && b == 0 && c == 0))
+            }
+            IpAddr::V6(v) => {
+                // Only global unicast, 2000::/3. That alone refuses the
+                // ranges a translator can turn into an IPv4 destination the
+                // rules above would refuse: IPv4-mapped and IPv4-compatible
+                // addresses and NAT64 64:ff9b::/96 and 64:ff9b:1::/48. It
+                // also refuses unique-local, link-local, site-local and the
+                // discard prefix. Inside 2000::/3, refuse the IETF special
+                // block 2001::/23 (Teredo and others), the documentation
+                // ranges 2001:db8::/32 and 3fff::/20, and 6to4 2002::/16,
+                // which embeds IPv4.
+                let [first, second, ..] = v.segments();
+                first & 0xe000 == 0x2000
+                    && !(first == 0x2001 && second < 0x0200)
+                    && !(first == 0x2001 && second == 0x0db8)
+                    && first != 0x2002
+                    && first & 0xfff0 != 0x3ff0
+            }
+        }
+    }
+
+    /// CreatePermission is IP-scoped and ignores port 0 per RFC 5766 §9.1 /
+    /// RFC 8656 §10.2, while still enforcing own-IP and bridge isolation.
+    fn allowed_permission(
+        config: &Config,
+        ports: &HashSet<u16>,
+        advertised_ports: &HashSet<u16>,
+        address: SocketAddr,
+    ) -> bool {
+        let ip = address.ip();
+        let port = address.port();
+        if config.local_peer_bridge {
+            if !local_bridge_address(ip) {
+                return false;
+            }
+            if ip == config.relay_ip {
+                return if port == 0 {
+                    !ports.is_empty()
+                } else {
+                    ports.contains(&port)
+                };
+            }
+            if !matches!(ip, IpAddr::V4(peer) if config.bridge_peer_ips.contains(&peer)) {
+                return false;
+            }
+            return port == 0
+                || config
+                    .relay_port_range
+                    .is_some_and(|(first, last)| (first..=last).contains(&port));
+        }
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        if ip.is_loopback() && !config.allow_loopback_peers {
+            return false;
+        }
+        if config.relay_port_mappings.is_some()
+            && (ip == config.relay_ip || Some(ip) == config.advertised_ip)
+        {
+            return if port == 0 {
+                (ip == config.relay_ip && !ports.is_empty())
+                    || (Some(ip) == config.advertised_ip && !advertised_ports.is_empty())
+            } else {
+                (ip == config.relay_ip && ports.contains(&port))
+                    || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
+                        && advertised_ports.contains(&port))
+            };
+        }
+        if ip.is_loopback() {
+            return config.allow_loopback_peers;
+        }
+        if ip == config.relay_ip || Some(ip) == config.advertised_ip {
+            return if port == 0 {
+                (ip == config.relay_ip && !ports.is_empty())
+                    || (Some(ip) == config.advertised_ip && !advertised_ports.is_empty())
+            } else {
+                (ip == config.relay_ip && ports.contains(&port))
+                    || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
+                        && advertised_ports.contains(&port))
+            };
+        }
+        Self::allowed_external_ip(ip)
+    }
+
     fn allowed_peer(
         config: &Config,
         ports: &HashSet<u16>,
@@ -2313,53 +3079,30 @@ impl Server {
                 || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
                     && advertised_ports.contains(&address.port()));
         }
-        match ip {
-            IpAddr::V4(v) => {
-                let [a, b, c, _] = v.octets();
-                !(v.is_private()
-                    || v.is_link_local()
-                    || v.is_broadcast()
-                    || v.is_documentation()
-                    || a == 0
-                    || a >= 224
-                    || (a == 100 && (64..=127).contains(&b))
-                    || (a == 198 && (b == 18 || b == 19))
-                    || (a == 192 && b == 0 && c == 0))
-            }
-            IpAddr::V6(v) => {
-                // Only global unicast, 2000::/3. That alone refuses the
-                // ranges a translator can turn into an IPv4 destination the
-                // rules above would refuse: IPv4-mapped and IPv4-compatible
-                // addresses and NAT64 64:ff9b::/96 and 64:ff9b:1::/48. It
-                // also refuses unique-local, link-local, site-local and the
-                // discard prefix. Inside 2000::/3, refuse the IETF special
-                // block 2001::/23 (Teredo and others), the documentation
-                // ranges 2001:db8::/32 and 3fff::/20, and 6to4 2002::/16,
-                // which embeds IPv4.
-                let [first, second, ..] = v.segments();
-                first & 0xe000 == 0x2000
-                    && !(first == 0x2001 && second < 0x0200)
-                    && !(first == 0x2001 && second == 0x0db8)
-                    && first != 0x2002
-                    && first & 0xfff0 != 0x3ff0
-            }
-        }
+        Self::allowed_external_ip(ip)
     }
 
-    fn permission(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: [u8; 16]) {
+    fn permission_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: [u8; 16],
+        now: Instant,
+    ) {
         let mut peers = Vec::new();
         for (typ, value) in m.attributes().filter(|(t, _)| *t == PEER) {
             let _ = typ;
             let Some(address) = decode_address(value, &m.transaction) else {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             };
             if address.is_ipv4() != self.config.relay_ip.is_ipv4() {
-                self.error(client, peer, m, 443, Some(&key));
+                self.error_at(client, peer, m, 443, Some(&key), now);
                 return;
             }
-            if !self.peer_allowed(address) {
-                self.error(client, peer, m, 403, Some(&key));
+            if !self.permission_allowed(address) {
+                self.error_at(client, peer, m, 403, Some(&key), now);
                 return;
             }
             if !peers.contains(&address.ip()) {
@@ -2367,10 +3110,9 @@ impl Server {
             }
         }
         if peers.is_empty() {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
-        let now = Instant::now();
         let a = self
             .allocations
             .get_mut(&client)
@@ -2381,15 +3123,16 @@ impl Server {
             .filter(|ip| !a.permissions.iter().any(|p| p.ip == **ip))
             .count();
         if a.permissions.len() + new > MAX_PEERS {
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         }
         for ip in peers {
             Self::permit(a, ip, now);
         }
-        self.send_client(
+        self.send_client_at(
             client,
             &Builder::new(PERMISSION, 2, m.transaction).finish(Some(&key)),
+            now,
         );
     }
 
@@ -2404,29 +3147,36 @@ impl Server {
         }
     }
 
-    fn channel_bind(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: [u8; 16]) {
+    fn channel_bind_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: [u8; 16],
+        now: Instant,
+    ) {
         let Some(value) = m.attr(CHANNEL).filter(|v| v.len() == 4) else {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         };
         let number = u16::from_be_bytes([value[0], value[1]]);
         let Some(address) = m.address(PEER) else {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         };
         if !(0x4000..=0x4fff).contains(&number) {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
         if address.is_ipv4() != self.config.relay_ip.is_ipv4() {
-            self.error(client, peer, m, 443, Some(&key));
+            self.error_at(client, peer, m, 443, Some(&key), now);
             return;
         }
         if !self.peer_allowed(address) {
-            self.error(client, peer, m, 403, Some(&key));
+            self.error_at(client, peer, m, 403, Some(&key), now);
             return;
         }
-        let now = Instant::now();
+        let dynamic_policy = self.config.is_dynamic_peer_policy(address.ip());
         let a = self
             .allocations
             .get_mut(&client)
@@ -2436,33 +3186,36 @@ impl Server {
         if a.channels.iter().any(|c| {
             (c.number == number || c.peer == address) && (c.number != number || c.peer != address)
         }) {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
         if (!a.channels.iter().any(|c| c.number == number) && a.channels.len() >= MAX_PEERS)
             || (!a.permissions.iter().any(|p| p.ip == address.ip())
                 && a.permissions.len() >= MAX_PEERS)
         {
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         }
         if let Some(c) = a.channels.iter_mut().find(|c| c.number == number) {
             c.expires = now + Duration::from_secs(600);
+            c.dynamic_policy = dynamic_policy;
         } else {
             a.channels.push(Channel {
                 number,
                 peer: address,
                 expires: now + Duration::from_secs(600),
+                dynamic_policy,
             });
         }
         Self::permit(a, address.ip(), now);
-        self.send_client(
+        self.send_client_at(
             client,
             &Builder::new(CHANNEL_BIND, 2, m.transaction).finish(Some(&key)),
+            now,
         );
     }
 
-    fn send_indication(&mut self, client: Client, m: &Message<'_>) {
+    fn send_indication_at(&mut self, client: Client, m: &Message<'_>, now: Instant) {
         let (Some(peer), Some(data)) = (m.address(PEER), m.attr(DATA)) else {
             return;
         };
@@ -2471,7 +3224,6 @@ impl Server {
             self.stats.dropped_packets += 1;
             return;
         }
-        let now = Instant::now();
         let Some(a) = self.allocations.get_mut(&client).filter(|a| {
             a.expires > now
                 && self
@@ -2534,6 +3286,7 @@ impl Server {
         accepted
     }
 
+    #[cfg(test)]
     fn send_peer_packet(
         &mut self,
         client: Client,
@@ -2541,9 +3294,20 @@ impl Server {
         payload_bytes: usize,
         batch: &mut TcpReturnBatch,
     ) -> bool {
+        self.send_peer_packet_at(client, bytes, payload_bytes, batch, Instant::now())
+    }
+
+    fn send_peer_packet_at(
+        &mut self,
+        client: Client,
+        bytes: &[u8],
+        payload_bytes: usize,
+        batch: &mut TcpReturnBatch,
+        now: Instant,
+    ) -> bool {
         if !batch.enabled || bytes.len() > TCP_RETURN_BATCH_BYTES {
             self.flush_peer_batch(client, batch);
-            let accepted = self.send_client_packet(client, bytes, true);
+            let accepted = self.send_client_packet_at(client, bytes, true, now);
             if accepted {
                 self.forwarded(client, payload_bytes);
             }
@@ -2563,7 +3327,7 @@ impl Server {
         if bytes.len() > TCP_RETURN_BATCH_BYTES.saturating_sub(batch.bytes) || needs_queue_retry {
             self.flush_peer_batch(client, batch);
         }
-        let accepted = self.send_client_packet_inner(client, bytes, true, true, false);
+        let accepted = self.send_client_packet_inner_at(client, bytes, true, true, false, now);
         if accepted {
             batch.frames += 1;
             batch.bytes += bytes.len();
@@ -2607,12 +3371,17 @@ impl Server {
         true
     }
 
+    #[cfg(test)]
     fn receive_peer(&mut self, token: Token, input: &mut [u8]) -> bool {
-        let Some(client) = self.relays.get(&token).copied() else {
+        self.receive_peer_at(token, input, Instant::now())
+    }
+
+    fn receive_peer_at(&mut self, token: Token, input: &mut [u8], now: Instant) -> bool {
+        let Some((client, slot)) = self.relay_slot(token) else {
             return false;
         };
         let mut dispatch = PeerReturnDispatch::new();
-        let yielded = self.receive_peer_packets(client, input, &mut dispatch);
+        let yielded = self.receive_peer_packets_at(client, slot, input, &mut dispatch, now);
         // Includes WouldBlock, expiry/revocation and errors. No pending batch
         // relies on another readiness edge, timer, or datagram to be flushed.
         self.flush_peer_batch(client, &mut dispatch.batch);
@@ -2622,6 +3391,7 @@ impl Server {
         yielded
     }
 
+    #[cfg(test)]
     fn send_peer_return(
         &mut self,
         client: Client,
@@ -2629,10 +3399,21 @@ impl Server {
         payload_bytes: usize,
         dispatch: &mut PeerReturnDispatch,
     ) -> bool {
+        self.send_peer_return_at(client, bytes, payload_bytes, dispatch, Instant::now())
+    }
+
+    fn send_peer_return_at(
+        &mut self,
+        client: Client,
+        bytes: &[u8],
+        payload_bytes: usize,
+        dispatch: &mut PeerReturnDispatch,
+        now: Instant,
+    ) -> bool {
         if !dispatch.first_accepted {
             // No look-ahead syscall or batching state for the first eligible
             // return. A singleton uses the immediate forwarding path.
-            let accepted = self.send_client_packet_inner(client, bytes, true, false, true);
+            let accepted = self.send_client_packet_inner_at(client, bytes, true, false, true, now);
             if accepted {
                 dispatch.first_accepted = true;
                 self.forwarded(client, payload_bytes);
@@ -2647,25 +3428,19 @@ impl Server {
             dispatch.batch = self.peer_return_batch(client);
             dispatch.lent_output = dispatch.batch.enabled && self.swap_empty_peer_output(client);
         }
-        self.send_peer_packet(client, bytes, payload_bytes, &mut dispatch.batch)
+        self.send_peer_packet_at(client, bytes, payload_bytes, &mut dispatch.batch, now)
     }
 
-    fn receive_peer_packets(
+    fn receive_peer_packets_at(
         &mut self,
         client: Client,
+        slot: usize,
         input: &mut [u8],
         dispatch: &mut PeerReturnDispatch,
+        now: Instant,
     ) -> bool {
         for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
-            let now = Instant::now();
-            let Some(a) = self.allocations.get_mut(&client).filter(|a| {
-                a.expires > now
-                    && self
-                        .config
-                        .credential_authorizer
-                        .as_ref()
-                        .is_none_or(|allow| allow(&a.username))
-            }) else {
+            let Some(a) = self.allocations.get_slot_for_mut(slot, client) else {
                 return false;
             };
             // Receive directly after room for the largest TURN header. Return
@@ -2678,6 +3453,15 @@ impl Server {
                 }
                 Err(_) => return false,
             };
+            if a.expires <= now
+                || self
+                    .config
+                    .credential_authorizer
+                    .as_ref()
+                    .is_some_and(|allow| !allow(&a.username))
+            {
+                return false;
+            }
             let peer = Self::own_public_source(
                 &self.config,
                 &self.own_local_to_public,
@@ -2685,17 +3469,24 @@ impl Server {
                 now,
                 peer,
             );
-            if !a
-                .permissions
-                .iter()
-                .any(|p| p.ip == peer.ip() && p.expires > now)
+            if (self.config.is_dynamic_peer_policy(peer.ip())
+                && !Self::allowed_peer(
+                    &self.config,
+                    &self.relay_ports,
+                    &self.advertised_relay_ports,
+                    peer,
+                ))
+                || !a
+                    .permissions
+                    .iter()
+                    .any(|p| p.ip == peer.ip() && p.expires > now)
                 || !Self::within_budget(&mut a.bandwidth, &mut self.aggregate, n, now)
             {
                 self.stats.dropped_packets += 1;
                 self.flush_peer_batch(client, &mut dispatch.batch);
                 continue;
             }
-            if let Some(c) = a
+            let packet = if let Some(c) = a
                 .channels
                 .iter()
                 .find(|c| c.peer == peer && c.expires > now)
@@ -2709,10 +3500,7 @@ impl Server {
                     HEADROOM + n
                 };
                 input[HEADROOM + n..end].fill(0);
-                if !self.send_peer_return(client, &input[begin..end], n, dispatch) {
-                    self.flush_peer_batch(client, &mut dispatch.batch);
-                    continue;
-                }
+                (begin, end)
             } else {
                 // Data indications also use the reserved prefix of this buffer.
                 if n > 65_440 {
@@ -2720,11 +3508,7 @@ impl Server {
                     self.flush_peer_batch(client, &mut dispatch.batch);
                     continue;
                 }
-                let mut transaction = [0; 12];
-                if getrandom::fill(&mut transaction).is_err() {
-                    self.flush_peer_batch(client, &mut dispatch.batch);
-                    continue;
-                }
+                let transaction = self.rng.transaction();
                 let (address, address_len) = address_value(peer, &transaction);
                 let data_start = 20 + 4 + address_len + 4;
                 let len = (data_start + n + 3) & !3;
@@ -2740,9 +3524,36 @@ impl Server {
                 output[data_start - 4..data_start - 2].copy_from_slice(&DATA.to_be_bytes());
                 output[data_start - 2..data_start].copy_from_slice(&(n as u16).to_be_bytes());
                 output[data_start + n..len].fill(0);
-                if !self.send_peer_return(client, &output[..len], n, dispatch) {
-                    self.flush_peer_batch(client, &mut dispatch.batch);
-                    continue;
+                (begin, begin + len)
+            };
+            match client {
+                Client::Datagram(client_peer) => {
+                    let frame = &input[packet.0..packet.1];
+                    #[cfg(feature = "connected-udp")]
+                    let result = if let Some(socket) = a.client_socket.as_ref() {
+                        socket.send(frame)
+                    } else {
+                        self.listener.send_to(frame, client_peer)
+                    };
+                    #[cfg(not(feature = "connected-udp"))]
+                    let result = self.listener.send_to(frame, client_peer);
+                    if result.is_ok() {
+                        self.forwarded(client, n);
+                    } else {
+                        self.stats.dropped_packets += 1;
+                    }
+                }
+                Client::Stream(_) => {
+                    if !self.send_peer_return_at(
+                        client,
+                        &input[packet.0..packet.1],
+                        n,
+                        dispatch,
+                        now,
+                    ) {
+                        self.flush_peer_batch(client, &mut dispatch.batch);
+                        continue;
+                    }
                 }
             }
         }

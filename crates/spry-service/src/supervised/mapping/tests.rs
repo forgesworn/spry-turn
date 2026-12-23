@@ -867,3 +867,22 @@ fn a_restore_is_reported_as_a_count_only() {
         json!({"v":1,"event":"portmap","state":"restored","restored":5})
     );
 }
+
+#[test]
+fn next_wait_sleeps_until_the_earliest_check_or_retry_instead_of_polling() {
+    let (scratch, fixture) = (Scratch::new(), Fixture::new());
+    let gateway = FakeNatGateway::start(NatBehaviour::default());
+    let plan = plan(&gateway, None, &[Method::Pcp], &scratch, &fixture);
+    let mut session = start(&plan).unwrap();
+    assert_eq!(session.next_wait(), CHECK);
+    fixture.advance(45);
+    assert_eq!(session.next_wait(), Duration::from_secs(15));
+    // A scheduled retry shortens next_wait to the retry deadline.
+    gateway.set(NatBehaviour {
+        pcp: PcpMode::Silent,
+        ..NatBehaviour::default()
+    });
+    fixture.advance(16);
+    assert_eq!(session.tick(), Tick::Idle);
+    assert_eq!(session.next_wait(), RETRY);
+}

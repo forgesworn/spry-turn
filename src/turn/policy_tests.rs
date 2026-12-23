@@ -143,6 +143,39 @@ fn watched_policy_skips_idle_scans_but_observes_changes_expiry_and_live_packets(
     assert_eq!(server.relay_metrics().stream_allocations, 0);
 }
 
+#[test]
+fn waker_interrupts_idle_poll_and_idle_server_does_not_spin_on_policy_timer() {
+    use std::sync::atomic::AtomicUsize;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.credential_authorizer = Some(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        true
+    }));
+    let mut server = bind_server(config);
+    server.watch_policy_changes(Arc::new(AtomicBool::new(false)));
+    let waker = server.waker();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        waker.wake().unwrap();
+    });
+    let began = Instant::now();
+    server.poll_once(Duration::from_secs(10)).unwrap();
+    let elapsed = began.elapsed();
+    trigger.join().unwrap();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "waker did not interrupt blocked poll: {elapsed:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "idle poll with no allocations should not invoke credential authorizer"
+    );
+}
+
 fn wait_for_queued(server: &Server, token: Token, bytes: usize) {
     let mut queued = vec![0; bytes];
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -262,6 +295,7 @@ fn batch_output_relay(
                 number: 0x4000,
                 peer,
                 expires,
+                dynamic_policy: true,
             }],
             bandwidth: Bucket::new(64 * 1024 * 1024, 128 * 1024 * 1024, Instant::now()),
             requests: Bucket::new(
@@ -2132,6 +2166,7 @@ fn relay_overload_preserves_stream_and_resumes_both_framing_paths() {
                         number,
                         peer: peer_address,
                         expires,
+                        dynamic_policy: true,
                     })
                     .into_iter()
                     .collect(),
@@ -2363,6 +2398,7 @@ fn recovered_relay_packet(channel: Option<u16>) {
                     number,
                     peer: peer_address,
                     expires,
+                    dynamic_policy: true,
                 })
                 .into_iter()
                 .collect(),
@@ -3139,6 +3175,91 @@ fn ipv6_peers_are_global_unicast_without_embedded_or_translated_ipv4() {
     ] {
         assert!(!allowed(peer), "{peer} ({why}) must be refused");
     }
+}
+
+#[test]
+fn create_permission_accepts_port_zero_for_valid_peers_while_targets_still_require_a_port() {
+    let mut config = Config::local(vec![1; 32]);
+    let none = HashSet::new();
+    let live = HashSet::from([41000]);
+
+    // External IPv4/IPv6 peers admit port 0 for CreatePermission, never for Send/ChannelBind.
+    for addr in ["100.128.0.7:0", "8.8.8.8:0"] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        assert!(Server::allowed_permission(&config, &none, &none, addr));
+        assert!(!Server::allowed_peer(&config, &none, &none, addr));
+    }
+    let mut v6 = Config::local(vec![1; 32]);
+    v6.relay_ip = "2a00:1450:4009::1".parse().unwrap();
+    let v6_peer: SocketAddr = "[2606:4700::1111]:0".parse().unwrap();
+    assert!(Server::allowed_permission(&v6, &none, &none, v6_peer));
+    assert!(!Server::allowed_peer(&v6, &none, &none, v6_peer));
+
+    // Private, loopback (without opt-in), multicast, and unowned own-IP stay refused even at port 0.
+    for addr in ["10.0.0.1:0", "127.0.0.1:0", "224.0.0.1:0", "0.0.0.0:0"] {
+        assert!(!Server::allowed_permission(
+            &config,
+            &none,
+            &none,
+            addr.parse().unwrap()
+        ));
+    }
+
+    // Own public IP allows port 0 only while a live allocation port exists, and non-zero still
+    // requires exact port ownership.
+    config.relay_ip = "203.0.113.1".parse().unwrap();
+    assert!(!Server::allowed_permission(
+        &config,
+        &none,
+        &none,
+        "203.0.113.1:0".parse().unwrap()
+    ));
+    assert!(Server::allowed_permission(
+        &config,
+        &live,
+        &none,
+        "203.0.113.1:0".parse().unwrap()
+    ));
+    assert!(!Server::allowed_permission(
+        &config,
+        &live,
+        &none,
+        "203.0.113.1:22".parse().unwrap()
+    ));
+
+    // Mapped loopback own-IP enforces the same boundary.
+    let mut mapped = Config::local(vec![1; 32]);
+    mapped.advertised_ip = Some("127.0.0.2".parse().unwrap());
+    mapped.allow_loopback_peers = true;
+    mapped.relay_port_mappings = Some(vec![RelayPortMapping {
+        local_port: 41000,
+        advertised_port: 51000,
+    }]);
+    let pub_live = HashSet::from([51000]);
+    assert!(!Server::allowed_permission(
+        &mapped,
+        &none,
+        &none,
+        "127.0.0.1:0".parse().unwrap()
+    ));
+    assert!(Server::allowed_permission(
+        &mapped,
+        &live,
+        &pub_live,
+        "127.0.0.1:0".parse().unwrap()
+    ));
+    assert!(Server::allowed_permission(
+        &mapped,
+        &live,
+        &pub_live,
+        "127.0.0.2:0".parse().unwrap()
+    ));
+    assert!(!Server::allowed_permission(
+        &mapped,
+        &live,
+        &pub_live,
+        "127.0.0.1:22".parse().unwrap()
+    ));
 }
 
 /// An unauthenticated flood may spend the budget every source shares, but
@@ -4069,4 +4190,191 @@ fn a_challenge_nonce_verifies_the_address_it_was_sent_to() {
         challenge(&mut server, peer, &request(6, Some(&altered))),
         None
     );
+}
+
+#[test]
+fn connection_slots_invalidate_stale_tokens_across_reuse() {
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.max_connections = 2;
+    let mut server = bind_server(config);
+
+    let first = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    accept_stream(&mut server);
+    let old_token = *server.connections.keys().next().unwrap();
+    assert_eq!(old_token.0 & 3, 3);
+    assert!(server.connections.contains_key(&old_token));
+
+    drop(first);
+    server.close(old_token);
+    assert!(!server.connections.contains_key(&old_token));
+
+    let _second = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    accept_stream(&mut server);
+    let new_token = *server.connections.keys().next().unwrap();
+    assert_ne!(new_token, old_token);
+    assert_eq!(
+        ConnectionSlots::index(new_token),
+        ConnectionSlots::index(old_token)
+    );
+    assert!(server.connections.get(&old_token).is_none());
+    assert!(server.connections.remove(&old_token).is_none());
+    server.stream(old_token, &mut [0; MAX_PACKET + HEADROOM]);
+    assert_eq!(server.connections.len(), 1);
+}
+
+#[test]
+fn transaction_rng_produces_distinct_nonzero_data_indication_ids() {
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.allow_loopback_peers = true;
+    let mut server = bind_server(config);
+
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let key = Client::Datagram(client.local_addr().unwrap());
+    let relay_socket = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let relay_addr = relay_socket.local_addr().unwrap();
+    #[cfg(feature = "direct-index")]
+    let relay_token = server.relays.reserve(key);
+    #[cfg(not(feature = "direct-index"))]
+    let relay_token = {
+        let token = server.token();
+        server.relays.insert(token, key);
+        token
+    };
+    let expires = Instant::now() + Duration::from_secs(60);
+    server.insert_allocation(
+        key,
+        Allocation {
+            socket: relay_socket,
+            #[cfg(feature = "connected-udp")]
+            client_socket: None,
+            token: relay_token,
+            bound_address: relay_addr,
+            advertised_address: relay_addr,
+            username: "rng-fixture".into(),
+            transaction: [1; 12],
+            expires,
+            permissions: vec![Permission {
+                ip: peer.local_addr().unwrap().ip(),
+                expires,
+            }],
+            channels: Vec::new(),
+            bandwidth: Bucket::new(64 * 1024 * 1024, 128 * 1024 * 1024, Instant::now()),
+            requests: Bucket::new(
+                ALLOCATION_REQUESTS_PER_SECOND,
+                ALLOCATION_REQUEST_BURST,
+                Instant::now(),
+            ),
+        },
+    );
+
+    let mut ids = Vec::new();
+    let mut scratch = vec![0; MAX_PACKET + HEADROOM];
+    for seq in 0..4u8 {
+        peer.send_to(&[seq; 16], relay_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut peek = [0; 1];
+        loop {
+            match server.allocations[&key].socket.peek_from(&mut peek) {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("peek_from failed: {e}"),
+            }
+        }
+        server.receive_peer(relay_token, &mut scratch);
+        let mut reply = [0; 256];
+        let (n, _) = client.recv_from(&mut reply).unwrap();
+        let message = Message::parse(&reply[..n]).unwrap();
+        assert_eq!((message.method, message.class), (DATA_METHOD, 1));
+        assert_ne!(message.transaction, [0; 12]);
+        assert!(!ids.contains(&message.transaction));
+        ids.push(message.transaction);
+    }
+}
+
+#[test]
+fn aligned_stream_channel_round_trip_keeps_zero_connection_buffer_growth() {
+    let (mut server, mut clients, tokens) = batch_output_fixture(1);
+    let token = tokens[0];
+    let key = Client::Stream(token);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let (relay_token, _) = batch_output_relay(&mut server, key, peer_addr);
+    server
+        .poll
+        .registry()
+        .register(
+            &mut server.allocations.get_mut(&key).unwrap().socket,
+            relay_token,
+            Interest::READABLE,
+        )
+        .unwrap();
+    server.connections.get_mut(&token).unwrap().allocation = server.allocations.slot_of(&key);
+
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&0x4000u16.to_be_bytes());
+    frame.extend_from_slice(&12u16.to_be_bytes());
+    frame.extend_from_slice(b"aligned-ping");
+    clients[0].set_nonblocking(false).unwrap();
+    clients[0]
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    clients[0].write_all(&frame).unwrap();
+
+    let mut peer_buf = [0u8; 64];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll_once(Duration::from_millis(5)).unwrap();
+        match peer.recv_from(&mut peer_buf) {
+            Ok((n, from)) => {
+                assert_eq!(&peer_buf[..n], b"aligned-ping");
+                peer.send_to(b"aligned-pong", from).unwrap();
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "peer never received ping");
+            }
+            Err(e) => panic!("peer recv failed: {e}"),
+        }
+    }
+
+    let mut reply = [0u8; 16];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll_once(Duration::from_millis(5)).unwrap();
+        match clients[0].read_exact(&mut reply) {
+            Ok(()) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "client never received pong");
+            }
+            Err(e) => panic!("client read failed: {e}"),
+        }
+    }
+    assert_eq!(
+        wire::channel(&reply),
+        Some((0x4000, b"aligned-pong".as_slice()))
+    );
+    let conn = &server.connections[&token];
+    assert_eq!(conn.input.capacity(), 0);
+    assert_eq!(conn.output.capacity(), 0);
+    assert!(server.is_relay(relay_token));
 }

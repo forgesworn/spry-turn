@@ -739,6 +739,7 @@ fn status_line((allocations, bytes_relayed, last): (u64, u64, Option<u64>)) -> V
 struct EmbeddedRelay {
     policy: Arc<Policy>,
     stop: Arc<AtomicBool>,
+    waker: turn::WakeHandle,
     counts: Arc<Counts>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -749,9 +750,12 @@ impl EmbeddedRelay {
         policy: Arc<Policy>,
     ) -> io::Result<Self> {
         let mut server = policy.bind(config)?;
+        let waker = server.waker();
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
         let counts = Arc::new(Counts {
+            bytes_relayed: AtomicU64::new(carried.0),
+            last_allocation: AtomicU64::new(carried.1.unwrap_or(0)),
             carried_bytes: carried.0,
             carried_last: carried.1.unwrap_or(0),
             ..Counts::default()
@@ -760,8 +764,9 @@ impl EmbeddedRelay {
         let thread = thread::Builder::new()
             .name("spry-forwarding".into())
             .spawn(move || {
+                published.publish(&server);
                 while !running.load(Ordering::Acquire) {
-                    if server.poll_once(Duration::from_millis(50)).is_err() {
+                    if server.poll_once(Duration::from_secs(60)).is_err() {
                         break;
                     }
                     published.publish(&server);
@@ -770,6 +775,7 @@ impl EmbeddedRelay {
         Ok(Self {
             policy,
             stop,
+            waker,
             counts,
             thread: Some(thread),
         })
@@ -784,6 +790,7 @@ impl EmbeddedRelay {
     }
     fn halt(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.waker.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

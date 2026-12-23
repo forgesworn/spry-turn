@@ -22,7 +22,7 @@
 //! wraps them. See `docs/embedding.md` for the rules a caller follows.
 use crate::capi::{
     Next, SPRY_RELAY_ABI_VERSION, SPRY_RELAY_ERR_ARGUMENT, SPRY_RELAY_MAX_ARGS,
-    SPRY_RELAY_MAX_SETTINGS, SPRY_RELAY_OK, SpryRelay, guard,
+    SPRY_RELAY_MAX_SETTINGS, SPRY_RELAY_MAX_TEXT, SPRY_RELAY_OK, SpryRelay, guard,
 };
 use std::{
     ffi::{c_char, c_void},
@@ -40,6 +40,7 @@ type Jboolean = u8;
 
 // Indices into `struct JNINativeInterface` (JNI specification, "Interface
 // Function Table"; the first four entries are reserved).
+const EXCEPTION_CLEAR: usize = 17;
 const DELETE_LOCAL_REF: usize = 23;
 const GET_STRING_UTF_LENGTH: usize = 168;
 const GET_STRING_UTF_CHARS: usize = 169;
@@ -74,10 +75,21 @@ macro_rules! call {
     }};
 }
 
+/// Clear any pending JNI exception so subsequent JNI calls stay valid.
+///
+/// # Safety
+///
+/// `env` is the `JNIEnv *` passed to the current native call, on the thread
+/// it was passed on.
+unsafe fn clear_exception(env: Env) {
+    call!(env, EXCEPTION_CLEAR, fn() -> (),);
+}
+
 /// Copy a `String[]` into Rust strings. `None` for a null array, a null
-/// element, more than `limit` elements, or text the JVM cannot give as
-/// UTF-8 (JNI's modified UTF-8 matches UTF-8 except for NUL and characters
-/// outside the Basic Multilingual Plane, which are refused here).
+/// element, more than `limit` elements, text longer than
+/// `SPRY_RELAY_MAX_TEXT`, or text the JVM cannot give as UTF-8 (JNI's modified
+/// UTF-8 matches UTF-8 except for NUL and characters outside the Basic
+/// Multilingual Plane, which are refused here).
 ///
 /// # Safety
 ///
@@ -102,8 +114,20 @@ unsafe fn strings(env: Env, array: Object, limit: usize) -> Option<Vec<String>> 
             index as Jint
         );
         if element.is_null() {
+            if call!(env, EXCEPTION_CHECK, fn() -> Jboolean,) != 0 {
+                // SAFETY: `env` is the current call's JNI environment.
+                unsafe { clear_exception(env) };
+            }
             return None;
         }
+        let length = call!(env, GET_STRING_UTF_LENGTH, fn(Object) -> Jint, element);
+        let Some(length) = usize::try_from(length)
+            .ok()
+            .filter(|&length| length <= SPRY_RELAY_MAX_TEXT)
+        else {
+            call!(env, DELETE_LOCAL_REF, fn(Object) -> (), element);
+            return None;
+        };
         let text = call!(
             env,
             GET_STRING_UTF_CHARS,
@@ -112,15 +136,16 @@ unsafe fn strings(env: Env, array: Object, limit: usize) -> Option<Vec<String>> 
             ptr::null_mut()
         );
         let copied = if text.is_null() {
+            if call!(env, EXCEPTION_CHECK, fn() -> Jboolean,) != 0 {
+                // SAFETY: `env` is the current call's JNI environment.
+                unsafe { clear_exception(env) };
+            }
             None
         } else {
-            let length = call!(env, GET_STRING_UTF_LENGTH, fn(Object) -> Jint, element);
-            let copied = usize::try_from(length).ok().and_then(|length| {
-                // SAFETY: the JVM returned `length` bytes of modified UTF-8
-                // at `text`, valid until they are released below.
-                let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length) };
-                std::str::from_utf8(bytes).ok().map(str::to_owned)
-            });
+            // SAFETY: the JVM returned `length` bytes of modified UTF-8
+            // at `text`, valid until they are released below.
+            let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length) };
+            let copied = std::str::from_utf8(bytes).ok().map(str::to_owned);
             call!(
                 env,
                 RELEASE_STRING_UTF_CHARS,
@@ -137,7 +162,12 @@ unsafe fn strings(env: Env, array: Object, limit: usize) -> Option<Vec<String>> 
 }
 
 /// The handle a `Long` carries, or `None` for 0.
-fn relay<'a>(handle: Jlong) -> Option<&'a SpryRelay> {
+///
+/// # Safety
+///
+/// `handle` must be 0 or a live handle returned by `start` that `free` has
+/// not yet consumed, and must remain valid for `'a`.
+unsafe fn relay<'a>(handle: Jlong) -> Option<&'a SpryRelay> {
     let pointer = handle as usize as *const SpryRelay;
     // SAFETY: a non-zero handle is one `start` returned and `free` has not
     // yet consumed, by the documented contract; it is used only through a
@@ -171,10 +201,11 @@ pub unsafe extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_start(
 ) -> Jlong {
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: the JVM's environment and references for this call.
-        let args = unsafe { strings(env, args, SPRY_RELAY_MAX_ARGS) };
-        // SAFETY: as above.
-        let settings = unsafe { strings(env, environment, SPRY_RELAY_MAX_SETTINGS) };
-        let (Some(args), Some(settings)) = (args, settings) else {
+        let Some(args) = (unsafe { strings(env, args, SPRY_RELAY_MAX_ARGS) }) else {
+            return 0;
+        };
+        // SAFETY: as above; `args` succeeded without leaving a pending exception.
+        let Some(settings) = (unsafe { strings(env, environment, SPRY_RELAY_MAX_SETTINGS) }) else {
             return 0;
         };
         SpryRelay::start(args, settings).map_or(0, |relay| Box::into_raw(relay) as usize as Jlong)
@@ -199,8 +230,16 @@ pub unsafe extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_nextLine(
     timeout_millis: Jint,
 ) -> Object {
     catch_unwind(AssertUnwindSafe(|| {
-        let empty = || call!(env, NEW_BYTE_ARRAY, fn(Jint) -> Object, 0);
-        let Some(relay) = relay(handle) else {
+        let empty = || {
+            let created = call!(env, NEW_BYTE_ARRAY, fn(Jint) -> Object, 0);
+            if created.is_null() && call!(env, EXCEPTION_CHECK, fn() -> Jboolean,) != 0 {
+                // SAFETY: `env` is the current call's JNI environment.
+                unsafe { clear_exception(env) };
+            }
+            created
+        };
+        // SAFETY: `handle` follows the documented contract for this call.
+        let Some(relay) = (unsafe { relay(handle) }) else {
             return empty();
         };
         let timeout = Duration::from_millis(u64::try_from(timeout_millis).unwrap_or(0));
@@ -211,7 +250,11 @@ pub unsafe extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_nextLine(
             };
             let created = call!(env, NEW_BYTE_ARRAY, fn(Jint) -> Object, length);
             if created.is_null() {
-                // OutOfMemoryError is pending; the line stays for later.
+                if call!(env, EXCEPTION_CHECK, fn() -> Jboolean,) != 0 {
+                    // SAFETY: `env` is the current call's JNI environment.
+                    unsafe { clear_exception(env) };
+                }
+                // OutOfMemoryError is cleared; the line stays for later.
                 return false;
             }
             call!(
@@ -224,6 +267,8 @@ pub unsafe extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_nextLine(
                 line.as_ptr().cast::<i8>()
             );
             if call!(env, EXCEPTION_CHECK, fn() -> Jboolean,) != 0 {
+                // SAFETY: `env` is the current call's JNI environment.
+                unsafe { clear_exception(env) };
                 call!(env, DELETE_LOCAL_REF, fn(Object) -> (), created);
                 return false;
             }
@@ -250,29 +295,43 @@ pub extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_panicProbe(
 }
 
 /// `stop(handle: Long): Int`: ask for an orderly stop and return at once.
+///
+/// # Safety
+///
+/// Called by the JVM; `handle` follows the documented contract.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_stop(
+pub unsafe extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_stop(
     _env: Env,
     _class: Object,
     handle: Jlong,
 ) -> Jint {
-    guard(|| match relay(handle) {
-        Some(relay) => {
-            relay.stop();
-            SPRY_RELAY_OK
+    guard(|| {
+        // SAFETY: `handle` follows the documented contract for this call.
+        match unsafe { relay(handle) } {
+            Some(relay) => {
+                relay.stop();
+                SPRY_RELAY_OK
+            }
+            None => SPRY_RELAY_ERR_ARGUMENT,
         }
-        None => SPRY_RELAY_ERR_ARGUMENT,
     })
 }
 
 /// `exitCode(handle: Long): Int`: `-1` while running, else the exit code.
+///
+/// # Safety
+///
+/// Called by the JVM; `handle` follows the documented contract.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_exitCode(
+pub unsafe extern "system" fn Java_dev_forgesworn_spry_SpryRelayNative_exitCode(
     _env: Env,
     _class: Object,
     handle: Jlong,
 ) -> Jint {
-    guard(|| relay(handle).map_or(SPRY_RELAY_ERR_ARGUMENT, SpryRelay::exit_code))
+    guard(|| {
+        // SAFETY: `handle` follows the documented contract for this call.
+        unsafe { relay(handle) }.map_or(SPRY_RELAY_ERR_ARGUMENT, SpryRelay::exit_code)
+    })
 }
 
 /// `free(handle: Long): Int`: stop, wait up to seven seconds and free. The

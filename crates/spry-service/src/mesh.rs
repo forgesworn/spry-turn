@@ -4,7 +4,7 @@ use spry_link::{
     identity::{Event, Identity},
     peer::{self, Datagram, FIRST_RELAY, LAST_RELAY, MAX_PEERS, PacketSession, PeerCard},
 };
-use spry_turn::turn::{Config, Server};
+use spry_turn::turn::{Config, Server, WakeHandle};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -77,6 +77,8 @@ pub struct Mesh {
     connected: Arc<AtomicUsize>,
     stats: Arc<RwLock<MeshStats>>,
     stop: Arc<AtomicBool>,
+    peers_changed: Arc<AtomicBool>,
+    waker: WakeHandle,
     core: Option<thread::JoinHandle<()>>,
     manager: JoinHandle<()>,
 }
@@ -123,9 +125,11 @@ impl Mesh {
         let allocation_limit = turn.max_allocations;
         let per_device_allocation_limit = turn.max_per_user;
         let mut server = Server::bind(turn)?;
+        let waker = server.waker();
         let allowed: Allowed = Arc::new(RwLock::new(HashMap::new()));
         let ports: Ports = Arc::new(RwLock::new(HashSet::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let peers_changed = Arc::new(AtomicBool::new(false));
         let started_at = now();
         let stats = Arc::new(RwLock::new(MeshStats {
             started_at,
@@ -133,47 +137,67 @@ impl Mesh {
             per_device_allocation_limit,
             ..MeshStats::default()
         }));
-        let (stop_core, core_peers, core_ports, core_stats) =
-            (stop.clone(), allowed.clone(), ports.clone(), stats.clone());
+        let (stop_core, core_peers_changed, core_peers, core_ports, core_stats) = (
+            stop.clone(),
+            peers_changed.clone(),
+            allowed.clone(),
+            ports.clone(),
+            stats.clone(),
+        );
         let core = thread::Builder::new()
             .name("spry-forwarding".into())
             .spawn(move || {
                 let mut last_peers = HashSet::new();
+                let mut last_sync = Instant::now() - Duration::from_secs(1);
+                let mut last_metrics = Instant::now() - Duration::from_millis(50);
+                let mut last_allocations = usize::MAX;
                 while !stop_core.load(Ordering::Acquire) {
-                    let desired: HashSet<_> = match core_peers.read() {
-                        Ok(cards) => cards
-                            .values()
-                            .filter(|card| card.expires_at > now())
-                            .map(|card| card.alias)
-                            .collect(),
-                        Err(_) => break,
-                    };
-                    if desired != last_peers {
-                        if server.set_bridge_peer_ips(desired.clone()).is_err() {
+                    let sync_due = core_peers_changed.swap(false, Ordering::AcqRel)
+                        || last_sync.elapsed() >= Duration::from_secs(1);
+                    if sync_due {
+                        let desired: HashSet<_> = match core_peers.read() {
+                            Ok(cards) => cards
+                                .values()
+                                .filter(|card| card.expires_at > now())
+                                .map(|card| card.alias)
+                                .collect(),
+                            Err(_) => break,
+                        };
+                        if desired != last_peers {
+                            if server.set_bridge_peer_ips(desired.clone()).is_err() {
+                                break;
+                            }
+                            last_peers = desired;
+                        }
+                        last_sync = Instant::now();
+                    }
+                    if server.poll_once(Duration::from_secs(1)).is_err() {
+                        break;
+                    }
+                    let count = server.allocation_count();
+                    if count != last_allocations
+                        || last_metrics.elapsed() >= Duration::from_millis(50)
+                    {
+                        if let Ok(mut current) = core_stats.write() {
+                            *current = relay_stats(
+                                &server,
+                                started_at,
+                                allocation_limit,
+                                per_device_allocation_limit,
+                            );
+                        } else {
                             break;
                         }
-                        last_peers = desired;
-                    }
-                    if server.poll_once(Duration::from_millis(20)).is_err() {
-                        break;
-                    }
-                    if let Ok(mut current) = core_stats.write() {
-                        *current = relay_stats(
-                            &server,
-                            started_at,
-                            allocation_limit,
-                            per_device_allocation_limit,
-                        );
-                    } else {
-                        break;
-                    }
-                    let active: HashSet<_> = server.allocated_relay_ports().collect();
-                    if let Ok(mut ports) = core_ports.write() {
-                        if *ports != active {
-                            *ports = active;
+                        let active: HashSet<_> = server.allocated_relay_ports().collect();
+                        if let Ok(mut ports) = core_ports.write() {
+                            if *ports != active {
+                                *ports = active;
+                            }
+                        } else {
+                            break;
                         }
-                    } else {
-                        break;
+                        last_allocations = count;
+                        last_metrics = Instant::now();
                     }
                 }
                 if let Ok(mut ports) = core_ports.write() {
@@ -202,6 +226,8 @@ impl Mesh {
             connected,
             stats,
             stop,
+            peers_changed,
+            waker,
             core: Some(core),
             manager,
         })
@@ -266,6 +292,8 @@ impl Mesh {
         }
         let cards = valid.values().cloned().collect();
         *self.allowed.write().map_err(|_| failure())? = valid;
+        self.peers_changed.store(true, Ordering::Release);
+        let _ = self.waker.wake();
         self.updates.send_replace(cards);
         Ok(())
     }
@@ -274,6 +302,7 @@ impl Drop for Mesh {
     fn drop(&mut self) {
         self.manager.abort();
         self.stop.store(true, Ordering::Release);
+        let _ = self.waker.wake();
         if let Some(core) = self.core.take() {
             let _ = core.join();
         }
