@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.5 (23 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; performance figures
+come from local loopback measurements rather than WAN or real-device calls.
+
+- Decline standalone unauthenticated STUN Binding lookups with 403 on the
+  paired TURN profile (`Server::disable_standalone_binding`) while keeping
+  authenticated allocations and ICE checks working.
+- Guard empty writes against null copies in `spry_relay_next_line` and clear
+  pending JVM exceptions and oversized UTF strings at every JNI entry point.
+- Ignore port zero in `CreatePermission` per RFC 5766 / RFC 8656 while still
+  enforcing own-IP and bridge isolation.
+- Harden `spry-portmap` mapping ledgers with single-write atomic `upsert`,
+  `0o600` private regular-file checks, directory syncing and unique temp files.
+- Add `Server::waker` (`WakeHandle`) so idle relays, mesh forwarders and port
+  mappers block until woken instead of spinning on 20 ms to 500 ms timers.
+- Speed up the safe-Rust packet forwarding paths: 64-bit sub-second token
+  refills, generation-tagged connection slots, slot-indexed allocation lookups,
+  SplitMix64 Data-indication transaction IDs, cached static channel policies,
+  single per-poll clock capture, direct immediate plain-TCP socket writes and
+  zero-copy aligned stream reads.
+
 ## 0.5.4 (20 December 2026)
 
 This MIT prerelease improves forwarding with live access checks and ends
