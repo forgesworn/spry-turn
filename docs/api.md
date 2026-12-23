@@ -1,6 +1,6 @@
 # Rust and WASM API reference
 
-Version 0.5.4. Source is authoritative; there is no published crates.io,
+Version 0.5.5. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -57,6 +57,8 @@ loopback-only listener; embedding hosts must enforce the same policy.
 | `Server::bind(config: Config)` | `io::Result<Server>` |
 | `server.local_addr()` | `io::Result<SocketAddr>` |
 | `server.poll_once(timeout: Duration)` | `io::Result<()>`; processes readiness and expiry work |
+| `server.waker()` | `WakeHandle` (`Clone + Send + Sync`); `handle.wake()` interrupts a blocked `poll_once` call immediately |
+| `server.disable_standalone_binding()` | Declines unauthenticated standalone STUN Binding requests with 403 and no mapped address; authenticated allocations and ICE checks are unaffected |
 | `server.watch_policy_changes(changed: Arc<AtomicBool>)` | Opt in to scanning idle allocations on a policy change or a 50 ms deadline. Give each server its own flag and call `changed.store(true, Ordering::Release)` after publishing changes to the callback's shared state. The server clears the flag before each notified scan. |
 | `server.stats()` | Copy of `limits::Stats` aggregate counters |
 | `server.relay_metrics()` | Copy of `turn::RelayMetrics`: UDP/stream allocation gauges, open streams, per-transport forwarded payload bytes, forwarded/dropped packets, stream errors, separate connection/allocation capacity refusals and request refusals by budget |
@@ -71,10 +73,14 @@ process-local counters, not a remote monitoring or billing API.
 
 Without a change flag, a configured authoriser keeps its original per-poll
 scan. Both modes check the live authoriser for payloads and authenticated
-requests. The flag does not wake a blocked poll. The relay caps its wait
-at the next scan deadline, subject to host scheduling. A continuously busy
-UDP or accept socket yields after 32 attempts, including rejected traffic.
-The next poll resumes outstanding work without waiting for another event.
+requests. The flag does not itself wake a blocked poll; pair it with
+`server.waker()` (`WakeHandle::wake`) to interrupt a blocked `poll_once`
+immediately on a policy or peer update. When active allocations or
+connections exist, the relay caps its wait at the next sweep or scan
+deadline; an idle server with no live allocations or connections waits
+for the caller's full timeout. A continuously busy UDP or accept socket
+yields after 32 attempts, including rejected traffic. The next poll
+resumes outstanding work without waiting for another event.
 
 ### Private node observation
 

@@ -22,9 +22,26 @@ impl Bucket {
     }
 
     fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.updated);
-        let added = (elapsed.as_nanos() * u128::from(self.per_second) / 1_000_000_000)
-            .min(u128::from(u64::MAX)) as u64;
+        if now <= self.updated {
+            return;
+        }
+        if self.available == self.capacity {
+            self.updated = now;
+            return;
+        }
+        let elapsed = now.duration_since(self.updated);
+        let added = if elapsed.as_secs() == 0 {
+            match u64::from(elapsed.subsec_nanos()).checked_mul(self.per_second) {
+                Some(product) => product / 1_000_000_000,
+                None => {
+                    (u128::from(elapsed.subsec_nanos()) * u128::from(self.per_second)
+                        / 1_000_000_000) as u64
+                }
+            }
+        } else {
+            (elapsed.as_nanos() * u128::from(self.per_second) / 1_000_000_000)
+                .min(u128::from(u64::MAX)) as u64
+        };
         if added != 0 {
             self.available = self.available.saturating_add(added).min(self.capacity);
             self.updated = now;
@@ -198,5 +215,35 @@ mod tests {
         assert!(table.take(1, start).is_some());
         assert!(table.take(1, start).is_some());
         assert!(table.take(1, start).is_none());
+    }
+
+    #[test]
+    fn refill_fast_paths_keep_full_timestamp_and_fractional_progress() {
+        let start = Instant::now();
+        let mut bucket = Bucket::new(100, 200, start);
+        // Full bucket advances updated timestamp without losing capacity,
+        // and same-or-earlier timestamps are no-ops.
+        let t1 = start + Duration::from_secs(10);
+        assert!(bucket.take(50, t1));
+        assert!(bucket.take(150, t1));
+        assert!(!bucket.take(1, t1));
+
+        // Sub-token steps (5 ms at 100/s = 0.5 tokens) accumulate rather than
+        // dropping fractional progress before reaching 1 token at 10 ms.
+        let mut bucket = Bucket::new(100, 10, start);
+        assert!(bucket.take(10, start));
+        let half = start + Duration::from_millis(5);
+        assert!(!bucket.take(1, half));
+        assert!(!bucket.take(1, half));
+        let full_one = start + Duration::from_millis(10);
+        assert!(bucket.take(1, full_one));
+        assert!(!bucket.take(1, full_one));
+
+        // Returning to capacity then skipping forward keeps updated accurate.
+        bucket.give_back(10);
+        let t2 = start + Duration::from_secs(2);
+        assert!(bucket.take(10, t2));
+        // Now at t2 with 0 tokens; 5 ms later must not yield 1 token from t0.
+        assert!(!bucket.take(1, t2 + Duration::from_millis(5)));
     }
 }

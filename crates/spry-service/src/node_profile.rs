@@ -3,7 +3,7 @@
 use crate::node::ServiceState;
 use serde_json::{Value, json};
 use spry_access::{Authority, Refused, Result};
-use spry_turn::turn::{CredentialAuthorizer, Server};
+use spry_turn::turn::{CredentialAuthorizer, Server, WakeHandle};
 use std::{
     collections::HashMap,
     sync::{
@@ -40,6 +40,7 @@ pub(crate) struct Policy {
     pairing: Option<String>,
     view: Arc<RwLock<View>>,
     changed: Arc<AtomicBool>,
+    waker: Mutex<Option<WakeHandle>>,
     pub allocations: AtomicU64,
     pub forwarded_bytes: AtomicU64,
     metrics: Mutex<Option<MetricsSnapshot>>,
@@ -73,6 +74,7 @@ impl Policy {
             pairing,
             view: Arc::new(RwLock::new(View::default())),
             changed: Arc::new(AtomicBool::new(false)),
+            waker: Mutex::new(None),
             allocations: AtomicU64::new(0),
             forwarded_bytes: AtomicU64::new(0),
             metrics: Mutex::new(None),
@@ -128,10 +130,25 @@ impl Policy {
         })
     }
 
+    fn notify_change(&self) {
+        self.changed.store(true, Ordering::Release);
+        if let Ok(slot) = self.waker.lock() {
+            if let Some(waker) = slot.as_ref() {
+                let _ = waker.wake();
+            }
+        }
+    }
+
     pub fn bind(&self, mut config: spry_turn::turn::Config) -> std::io::Result<Server> {
         config.credential_authorizer = Some(self.authorizer());
         let mut server = Server::bind(config)?;
+        if self.keeper() {
+            server.disable_standalone_binding();
+        }
         server.watch_policy_changes(self.changed.clone());
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(server.waker());
+        }
         Ok(server)
     }
 
@@ -193,7 +210,7 @@ impl Policy {
                         // An old elapsed lease never brings old usernames back.
                         if view.lease.is_none_or(|until| until <= Instant::now()) {
                             view.users.clear();
-                            self.changed.store(true, Ordering::Release);
+                            self.notify_change();
                         }
                         view.lease = Some(Instant::now() + Duration::from_secs(LEASE_SECONDS));
                         return Ok(Some(json!({"v":1,"leaseSeconds":LEASE_SECONDS})));
@@ -258,7 +275,7 @@ impl Policy {
             view.limits.retain(|(grant, _), _| grant != token);
             view.users
                 .retain(|_, entry| entry.scope.0 != token && entry.expires > now);
-            self.changed.store(true, Ordering::Release);
+            self.notify_change();
             return Ok(());
         }
         if !self.keeper() {
@@ -274,7 +291,7 @@ impl Policy {
                                 .iter()
                                 .any(|key| key.as_str() == Some(&entry.scope.1)))
                 });
-                self.changed.store(true, Ordering::Release);
+                self.notify_change();
             }
             return Ok(());
         }
@@ -298,13 +315,14 @@ impl Policy {
             entry.expires = entry.expires.min(*end);
             entry.expires > now
         });
-        self.changed.store(true, Ordering::Release);
+        self.notify_change();
         Ok(())
     }
 }
 
 pub(crate) struct Relay {
     running: Arc<AtomicBool>,
+    waker: WakeHandle,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Relay {
@@ -318,6 +336,7 @@ impl Relay {
         // the remainder of that login while its replacement needs a port.
         config.max_allocation_lifetime = 30;
         let mut server = policy.bind(config)?;
+        let waker = server.waker();
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
@@ -334,32 +353,48 @@ impl Relay {
         let thread = thread::Builder::new()
             .name("spry-node-turn".into())
             .spawn(move || {
-                while active.load(Ordering::Acquire) {
-                    if server.poll_once(Duration::from_millis(50)).is_err() {
-                        break;
-                    }
-                    policy
-                        .allocations
-                        .store(server.allocation_count() as u64, Ordering::Relaxed);
-                    policy
-                        .forwarded_bytes
-                        .store(server.stats().forwarded_bytes, Ordering::Relaxed);
+                let publish_metrics = |server: &Server, now: Instant| -> bool {
                     let Ok(mut snapshot) = policy.metrics.lock() else {
-                        break;
+                        return false;
                     };
+                    let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     if let Some(snapshot) = snapshot.as_mut() {
-                        snapshot.elapsed_millis =
-                            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                        snapshot.observed = Instant::now();
+                        snapshot.elapsed_millis = elapsed;
+                        snapshot.observed = now;
                         snapshot.value = server.relay_metrics();
                     } else {
                         *snapshot = Some(MetricsSnapshot {
                             epoch: epoch.clone(),
-                            elapsed_millis: started.elapsed().as_millis().min(u128::from(u64::MAX))
-                                as u64,
-                            observed: Instant::now(),
+                            elapsed_millis: elapsed,
+                            observed: now,
                             value: server.relay_metrics(),
                         });
+                    }
+                    true
+                };
+                if !publish_metrics(&server, Instant::now()) {
+                    return;
+                }
+                let mut last_metrics = Instant::now();
+                let mut last_allocations = 0usize;
+                while active.load(Ordering::Acquire) {
+                    if server.poll_once(Duration::from_secs(5)).is_err() {
+                        break;
+                    }
+                    let count = server.allocation_count();
+                    policy.allocations.store(count as u64, Ordering::Relaxed);
+                    policy
+                        .forwarded_bytes
+                        .store(server.stats().forwarded_bytes, Ordering::Relaxed);
+                    let now = Instant::now();
+                    if count != last_allocations
+                        || now.saturating_duration_since(last_metrics) >= Duration::from_millis(50)
+                    {
+                        if !publish_metrics(&server, now) {
+                            break;
+                        }
+                        last_metrics = now;
+                        last_allocations = count;
                     }
                 }
                 if let Ok(mut authority) = state.lock() {
@@ -373,6 +408,7 @@ impl Relay {
             })?;
         Ok(Self {
             running,
+            waker,
             thread: Some(thread),
         })
     }
@@ -380,6 +416,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        let _ = self.waker.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

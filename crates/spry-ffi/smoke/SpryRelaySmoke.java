@@ -61,8 +61,11 @@ public final class SpryRelaySmoke {
         check(SpryRelayNative.exitCode(refused) == 1, "exit code 1");
         check(SpryRelayNative.free(refused) == 0, "freed");
 
-        // A malformed setting never starts a thread.
+        // A malformed setting or argument never starts a thread.
         check(SpryRelayNative.start(new String[0], new String[] {"NO_EQUALS"}) == 0, "malformed refused");
+        check(SpryRelayNative.start(null, new String[0]) == 0, "null args refused");
+        check(SpryRelayNative.start(new String[] {null}, new String[0]) == 0, "null element refused");
+        check(SpryRelayNative.start(new String[] {"x".repeat(8193)}, new String[0]) == 0, "oversized arg refused");
 
         // A loopback node. Nothing listens on the control relay port; the node
         // keeps trying in the background, which this smoke does not need.

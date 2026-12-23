@@ -198,21 +198,51 @@ pub struct Ledger {
     entries: Vec<Entry>,
 }
 
+/// Make a rename in `directory` durable. On Unix the directory itself is
+/// synced; on other platforms the file's contents are already synced before
+/// the atomic rename.
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
+}
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 impl Ledger {
     /// Load the record at `path`; a missing file is an empty record.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, Error> {
         let path = path.into();
-        let entries = match std::fs::File::open(&path) {
-            Ok(file) => {
-                let mut text = String::new();
-                file.take(MAX_FILE as u64 + 1)
-                    .read_to_string(&mut text)
-                    .map_err(|_| Error::Record("unreadable"))?;
-                decode(&text)?
+        let info = match std::fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path,
+                    entries: Vec::new(),
+                });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(Error::Io(error.kind())),
         };
+        if !info.is_file() || info.file_type().is_symlink() {
+            return Err(Error::Record("unreadable"));
+        }
+        if info.len() > MAX_FILE as u64 {
+            return Err(Error::Record("file too large"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if info.permissions().mode() & 0o077 != 0 {
+                return Err(Error::Record("record is not private"));
+            }
+        }
+        let file = std::fs::File::open(&path)?;
+        let mut text = String::new();
+        file.take(MAX_FILE as u64 + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| Error::Record("unreadable"))?;
+        let entries = decode(&text)?;
         Ok(Self { path, entries })
     }
 
@@ -227,8 +257,18 @@ impl Ledger {
     /// Add or replace (same method, protocol, gateway and external port) an
     /// entry, and save.
     pub fn record(&mut self, entry: Entry) -> Result<(), Error> {
+        self.upsert(entry, |_| false)
+    }
+
+    /// Atomically replace entries matching `replace` (or `same_mapping`) with
+    /// `entry`, and save once.
+    pub fn upsert(
+        &mut self,
+        entry: Entry,
+        mut replace: impl FnMut(&Entry) -> bool,
+    ) -> Result<(), Error> {
         let mut entries = self.entries.clone();
-        entries.retain(|known| !same_mapping(known, &entry));
+        entries.retain(|known| !replace(known) && !same_mapping(known, &entry));
         entries.push(entry);
         self.save(entries)
     }
@@ -242,21 +282,37 @@ impl Ledger {
 
     fn save(&mut self, entries: Vec<Entry>) -> Result<(), Error> {
         let text = encode(&entries)?;
-        let mut temporary = self.path.clone().into_os_string();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
+        let parent = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let info = std::fs::symlink_metadata(parent)?;
+        if !info.is_dir() || info.file_type().is_symlink() {
+            return Err(Error::Io(std::io::ErrorKind::PermissionDenied));
+        }
+        let mut suffix = [0u8; 16];
+        getrandom::fill(&mut suffix).map_err(|_| Error::Io(std::io::ErrorKind::Other))?;
+        let temporary = parent.join(format!(".mappings-{}.new", hex(&suffix)));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &self.path)?;
+        let result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &self.path)?;
+            sync_directory(parent)
+        })();
+        let _ = std::fs::remove_file(&temporary);
+        result?;
         self.entries = entries;
         Ok(())
     }
@@ -368,11 +424,44 @@ mod tests {
         assert_eq!(Ledger::load(&path).unwrap().entries().len(), 3);
         ledger.retain(|entry| entry.method != Method::Pcp).unwrap();
         assert_eq!(Ledger::load(&path).unwrap().entries().len(), 2);
+        // Upsert replaces matching entries atomically in one save.
+        let mut replacement = entries()[1].clone();
+        replacement.external_port = 40001;
+        ledger
+            .upsert(replacement, |known| {
+                known.protocol == Protocol::Tcp && known.internal == entries()[1].internal
+            })
+            .unwrap();
+        let reloaded = Ledger::load(&path).unwrap();
+        assert_eq!(reloaded.entries().len(), 2);
+        assert!(reloaded.entries().iter().any(|e| e.external_port == 40001));
+        assert!(!reloaded.entries().iter().any(|e| e.external_port == 40000));
+        // No temporary files remain after saving.
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name() != "mappings")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+
+            // Group/world-readable records and symlinks are refused.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                Ledger::load(&path).unwrap_err(),
+                Error::Record("record is not private")
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = directory.join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert_eq!(
+                Ledger::load(&link).unwrap_err(),
+                Error::Record("unreadable")
+            );
         }
         std::fs::remove_dir_all(&directory).unwrap();
     }
