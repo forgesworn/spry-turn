@@ -929,6 +929,11 @@ pub struct Server {
     /// Live allocations' advertised relay port to local relay port, and back.
     own_public_to_local: HashMap<u16, u16>,
     own_local_to_public: HashMap<u16, u16>,
+    /// Live allocations keyed by advertised and bound local port for
+    /// in-process hairpinning when the relay IP routes through a tunnel.
+    own_public_targets: HashMap<u16, (Client, usize)>,
+    own_local_targets: HashMap<u16, (Client, usize)>,
+    hairpin_buf: Vec<u8>,
     next_relay_mapping: usize,
     next_relay_port: u16,
     connections: ConnectionSlots,
@@ -1291,6 +1296,9 @@ impl Server {
             advertised_relay_ports: HashSet::new(),
             own_public_to_local: HashMap::new(),
             own_local_to_public: HashMap::new(),
+            own_public_targets: HashMap::new(),
+            own_local_targets: HashMap::new(),
+            hairpin_buf: Vec::new(),
             next_relay_mapping: 0,
             next_relay_port,
             connections: ConnectionSlots::default(),
@@ -2132,12 +2140,17 @@ impl Server {
 
     fn insert_allocation(&mut self, client: Client, allocation: Allocation) {
         let token = allocation.token;
+        let bound_port = allocation.bound_address.port();
+        let advertised_port = allocation.advertised_address.port();
         let (slot, old) = self.allocations.insert_with_slot(client, allocation);
         debug_assert!(old.is_none());
         #[cfg(feature = "direct-index")]
         self.relays.attach(token, slot);
         #[cfg(not(feature = "direct-index"))]
         let _ = token;
+        self.own_public_targets
+            .insert(advertised_port, (client, slot));
+        self.own_local_targets.insert(bound_port, (client, slot));
         if let Client::Stream(conn_token) = client {
             if let Some(conn) = self.connections.get_mut(&conn_token) {
                 conn.allocation = Some(slot);
@@ -2168,6 +2181,10 @@ impl Server {
             self.own_public_to_local
                 .remove(&allocation.advertised_address.port());
             self.own_local_to_public
+                .remove(&allocation.bound_address.port());
+            self.own_public_targets
+                .remove(&allocation.advertised_address.port());
+            self.own_local_targets
                 .remove(&allocation.bound_address.port());
             let _ = self.poll.registry().deregister(&mut allocation.socket);
             self.relays.remove(&allocation.token);
@@ -2456,6 +2473,28 @@ impl Server {
             self.stats.dropped_packets += 1;
             return;
         }
+        if let Some((dst_client, dst_slot, use_advertised)) = Self::own_allocation_target(
+            &self.config,
+            &self.own_public_targets,
+            &self.own_local_targets,
+            channel.peer,
+        ) {
+            let sender_source = if use_advertised {
+                a.advertised_address
+            } else {
+                a.bound_address
+            };
+            self.forwarded(client, data.len());
+            self.deliver_to_own_allocation(
+                dst_client,
+                dst_slot,
+                sender_source,
+                !use_advertised,
+                data,
+                now,
+            );
+            return;
+        }
         let target = Self::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
         if a.socket.send_to(data, target).is_ok() {
             self.forwarded(client, data.len());
@@ -2512,6 +2551,28 @@ impl Server {
                 || !Self::within_budget(&mut a.bandwidth, &mut self.aggregate, data.len(), now)
             {
                 self.stats.dropped_packets += 1;
+                return;
+            }
+            if let Some((dst_client, dst_slot, use_advertised)) = Self::own_allocation_target(
+                &self.config,
+                &self.own_public_targets,
+                &self.own_local_targets,
+                channel.peer,
+            ) {
+                let sender_source = if use_advertised {
+                    a.advertised_address
+                } else {
+                    a.bound_address
+                };
+                self.forwarded(client, data.len());
+                self.deliver_to_own_allocation(
+                    dst_client,
+                    dst_slot,
+                    sender_source,
+                    !use_advertised,
+                    data,
+                    now,
+                );
                 return;
             }
             let target =
@@ -3243,12 +3304,198 @@ impl Server {
             self.stats.dropped_packets += 1;
             return;
         }
+        if let Some((dst_client, dst_slot, use_advertised)) = Self::own_allocation_target(
+            &self.config,
+            &self.own_public_targets,
+            &self.own_local_targets,
+            peer,
+        ) {
+            let sender_source = if use_advertised {
+                a.advertised_address
+            } else {
+                a.bound_address
+            };
+            self.forwarded(client, data.len());
+            self.deliver_to_own_allocation(
+                dst_client,
+                dst_slot,
+                sender_source,
+                !use_advertised,
+                data,
+                now,
+            );
+            return;
+        }
         let target = Self::own_local_target(&self.config, &self.own_public_to_local, peer);
         if a.socket.send_to(data, target).is_ok() {
             self.forwarded(client, data.len());
         } else {
             self.stats.dropped_packets += 1;
         }
+    }
+
+    fn write_data_indication_header(
+        output: &mut [u8],
+        transaction: &[u8; 12],
+        address: &[u8],
+        address_len: usize,
+        data_start: usize,
+        total_len: usize,
+        payload_len: usize,
+    ) {
+        output[..2].copy_from_slice(&message_type(DATA_METHOD, 1).to_be_bytes());
+        output[2..4].copy_from_slice(&((total_len - 20) as u16).to_be_bytes());
+        output[4..8].copy_from_slice(&COOKIE.to_be_bytes());
+        output[8..20].copy_from_slice(transaction);
+        output[20..22].copy_from_slice(&PEER.to_be_bytes());
+        output[22..24].copy_from_slice(&(address_len as u16).to_be_bytes());
+        output[24..24 + address_len].copy_from_slice(&address[..address_len]);
+        output[data_start - 4..data_start - 2].copy_from_slice(&DATA.to_be_bytes());
+        output[data_start - 2..data_start].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    }
+
+    fn own_allocation_target(
+        config: &Config,
+        own_public_targets: &HashMap<u16, (Client, usize)>,
+        own_local_targets: &HashMap<u16, (Client, usize)>,
+        peer: SocketAddr,
+    ) -> Option<(Client, usize, bool)> {
+        if let Some(public) = config.advertised_ip {
+            if public != config.relay_ip && peer.ip() == public {
+                return own_public_targets
+                    .get(&peer.port())
+                    .map(|&(client, slot)| (client, slot, true));
+            }
+        }
+        if !config.relay_ip.is_loopback() && peer.ip() == config.relay_ip {
+            return own_local_targets
+                .get(&peer.port())
+                .map(|&(client, slot)| (client, slot, false));
+        }
+        None
+    }
+
+    /// Delivers a relay-to-relay hairpin packet directly inside the server
+    /// rather than calling `send_to` on `config.relay_ip`. Point-to-point
+    /// macOS `utun` VPN interfaces route local-IP packets down the tunnel
+    /// instead of loopback.
+    fn deliver_to_own_allocation(
+        &mut self,
+        dst_client: Client,
+        dst_slot: usize,
+        raw_source: SocketAddr,
+        translate_source: bool,
+        data: &[u8],
+        now: Instant,
+    ) {
+        let Some(dst) = self.allocations.get_slot_for_mut(dst_slot, dst_client) else {
+            self.stats.dropped_packets += 1;
+            return;
+        };
+        if dst.expires <= now
+            || self
+                .config
+                .credential_authorizer
+                .as_ref()
+                .is_some_and(|allow| !allow(&dst.username))
+        {
+            return;
+        }
+        let peer = if translate_source {
+            Self::own_public_source(
+                &self.config,
+                &self.own_local_to_public,
+                &dst.permissions,
+                now,
+                raw_source,
+            )
+        } else {
+            raw_source
+        };
+        if (self.config.is_dynamic_peer_policy(peer.ip())
+            && !Self::allowed_peer(
+                &self.config,
+                &self.relay_ports,
+                &self.advertised_relay_ports,
+                peer,
+            ))
+            || !dst
+                .permissions
+                .iter()
+                .any(|p| p.ip == peer.ip() && p.expires > now)
+            || !Self::within_budget(&mut dst.bandwidth, &mut self.aggregate, data.len(), now)
+        {
+            self.stats.dropped_packets += 1;
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.hairpin_buf);
+        buf.clear();
+        if let Some(c) = dst
+            .channels
+            .iter()
+            .find(|c| c.peer == peer && c.expires > now)
+        {
+            if data.len() > u16::MAX as usize {
+                self.hairpin_buf = buf;
+                self.stats.dropped_packets += 1;
+                return;
+            }
+            let total_len = if matches!(dst_client, Client::Stream(_)) {
+                (4 + data.len() + 3) & !3
+            } else {
+                4 + data.len()
+            };
+            buf.reserve(total_len);
+            buf.extend_from_slice(&c.number.to_be_bytes());
+            buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            buf.extend_from_slice(data);
+            buf.resize(total_len, 0);
+        } else {
+            if data.len() > 65_440 {
+                self.hairpin_buf = buf;
+                self.stats.dropped_packets += 1;
+                return;
+            }
+            let transaction = self.rng.transaction();
+            let (address, address_len) = address_value(peer, &transaction);
+            let data_start = 20 + 4 + address_len + 4;
+            let total_len = (data_start + data.len() + 3) & !3;
+            buf.resize(total_len, 0);
+            Self::write_data_indication_header(
+                &mut buf,
+                &transaction,
+                &address,
+                address_len,
+                data_start,
+                total_len,
+                data.len(),
+            );
+            buf[data_start..data_start + data.len()].copy_from_slice(data);
+            buf[data_start + data.len()..total_len].fill(0);
+        }
+        match dst_client {
+            Client::Datagram(client_peer) => {
+                #[cfg(feature = "connected-udp")]
+                let result = if let Some(socket) = dst.client_socket.as_ref() {
+                    socket.send(&buf)
+                } else {
+                    self.listener.send_to(&buf, client_peer)
+                };
+                #[cfg(not(feature = "connected-udp"))]
+                let result = self.listener.send_to(&buf, client_peer);
+                if result.is_ok() {
+                    self.forwarded(dst_client, data.len());
+                } else {
+                    self.stats.dropped_packets += 1;
+                }
+            }
+            Client::Stream(_) => {
+                if self.send_client_packet_at(dst_client, &buf, true, now) {
+                    self.forwarded(dst_client, data.len());
+                }
+            }
+        }
+        self.hairpin_buf = buf;
     }
 
     fn flush_peer_batch(&mut self, client: Client, batch: &mut TcpReturnBatch) -> bool {
@@ -3514,15 +3761,15 @@ impl Server {
                 let len = (data_start + n + 3) & !3;
                 let begin = HEADROOM - data_start;
                 let output = &mut input[begin..begin + len];
-                output[..2].copy_from_slice(&message_type(DATA_METHOD, 1).to_be_bytes());
-                output[2..4].copy_from_slice(&((len - 20) as u16).to_be_bytes());
-                output[4..8].copy_from_slice(&COOKIE.to_be_bytes());
-                output[8..20].copy_from_slice(&transaction);
-                output[20..22].copy_from_slice(&PEER.to_be_bytes());
-                output[22..24].copy_from_slice(&(address_len as u16).to_be_bytes());
-                output[24..24 + address_len].copy_from_slice(&address[..address_len]);
-                output[data_start - 4..data_start - 2].copy_from_slice(&DATA.to_be_bytes());
-                output[data_start - 2..data_start].copy_from_slice(&(n as u16).to_be_bytes());
+                Self::write_data_indication_header(
+                    output,
+                    &transaction,
+                    &address,
+                    address_len,
+                    data_start,
+                    len,
+                    n,
+                );
                 output[data_start + n..len].fill(0);
                 (begin, begin + len)
             };
