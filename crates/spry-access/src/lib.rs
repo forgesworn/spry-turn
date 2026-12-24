@@ -9,7 +9,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, digest::KeyInit};
 use secp256k1::{
     XOnlyPublicKey,
     schnorr::{self, Signature},
@@ -508,7 +508,7 @@ impl Authority {
     /// are removed in the same saved write. Returns the pairing id.
     pub fn trust_pairing(&mut self, key: &str, now: u64) -> Result<String> {
         need(is_point(key), 400, "Invalid pairing key.")?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.config.secret)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.config.secret)
             .map_err(|_| Refused(503, "Unavailable."))?;
         mac.update(format!("spry-supervised-pairing-v1:{key}").as_bytes());
         let id = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
@@ -546,7 +546,7 @@ impl Authority {
         Ok(id)
     }
     fn grant_token(&self, pair: &str, scope: &str, salt: &str) -> Result<String> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.config.secret)
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.config.secret)
             .map_err(|_| Refused(503, "Unavailable."))?;
         mac.update(format!("spry-grant-v1:{pair}:{scope}:{salt}").as_bytes());
         Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
@@ -752,7 +752,7 @@ impl Authority {
             .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
         let expires = now + PUBLIC_TTL;
         let username = format!("{expires}:pub-{}", hex(&label));
-        let mut mac = Hmac::<Sha1>::new_from_slice(&self.config.secret)
+        let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(&self.config.secret)
             .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
         mac.update(username.as_bytes());
         Ok(
@@ -1131,13 +1131,13 @@ impl Authority {
                         .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
                     hex(&label)
                 } else {
-                    let mut mac = Hmac::<Sha256>::new_from_slice(&self.config.secret)
+                    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.config.secret)
                         .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
                     mac.update(format!("spry-device-v1:{token}:{key}").as_bytes());
                     hex(&mac.finalize().into_bytes())
                 };
                 let username = format!("{expires}:{}", &label[..24]);
-                let mut mac = Hmac::<Sha1>::new_from_slice(&self.config.secret)
+                let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(&self.config.secret)
                     .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?;
                 mac.update(username.as_bytes());
                 Ok(

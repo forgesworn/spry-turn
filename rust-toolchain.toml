@@ -1,0 +1,8 @@
+# The compiler that CI, the release workflow and local checks build with.
+# Dependabot proposes each new stable release as a pull request. The container
+# image builds with the digest-pinned compiler in the Dockerfile and does not
+# copy this file, so the two are bumped by their own reviewed changes.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

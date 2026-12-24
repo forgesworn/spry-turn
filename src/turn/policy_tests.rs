@@ -825,7 +825,9 @@ fn batch_output_excludes_udp_and_tls() {
                 None
             }
         }
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(NoCertificate));
         server.connections.get_mut(&tokens[0]).unwrap().tls = Some(Box::new(
@@ -1172,7 +1174,9 @@ fn tls_control_reads_consume_budget_without_plaintext_or_false_eof() {
     let mut client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
     accept_stream(&mut server);
     let token = *server.connections.keys().next().unwrap();
-    let tls = rustls::ServerConfig::builder()
+    let tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(NoCertificate));
     server.connections.get_mut(&token).unwrap().tls = Some(Box::new(
@@ -1301,11 +1305,15 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
     let key = PrivateKeyDer::from_pem_file(private_key).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificates[0].clone()).unwrap();
-    let tls_server = rustls::ServerConfig::builder()
+    let tls_server = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .unwrap();
-    let tls_client = rustls::ClientConfig::builder()
+    let tls_client = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut client_tls = rustls::ClientConnection::new(
@@ -1989,7 +1997,7 @@ fn a_live_credential_policy_removes_only_the_revoked_allocation() {
     server.poll_once(Duration::ZERO).unwrap();
     assert_eq!(server.allocation_count(), 1);
     assert_eq!(
-        server.allocations.values().next().unwrap().username,
+        server.allocations.iter().next().unwrap().1.username,
         "aggregate-fixture-1"
     );
 }
@@ -2747,14 +2755,14 @@ fn mapped_loopback_endpoints_require_the_explicit_test_opt_in() {
     let public = HashSet::from([51000]);
     for endpoint in ["127.0.0.1:41000", "127.0.0.2:51000"] {
         let endpoint = endpoint.parse().unwrap();
-        assert!(!Server::allowed_peer(&config, &local, &public, endpoint));
+        assert!(!policy::allowed_peer(&config, &local, &public, endpoint));
         config.allow_loopback_peers = true;
-        assert!(Server::allowed_peer(&config, &local, &public, endpoint));
+        assert!(policy::allowed_peer(&config, &local, &public, endpoint));
         config.allow_loopback_peers = false;
     }
     config.allow_loopback_peers = true;
     for endpoint in ["127.0.0.1:51000", "127.0.0.2:41000"] {
-        assert!(!Server::allowed_peer(
+        assert!(!policy::allowed_peer(
             &config,
             &local,
             &public,
@@ -2776,13 +2784,13 @@ fn mapped_own_addresses_require_matching_live_endpoint_pairs() {
     let local = HashSet::from([41000]);
     let public = HashSet::from([51000]);
     for endpoint in ["127.0.0.1:41000", "203.0.113.7:51000"] {
-        assert!(Server::allowed_peer(
+        assert!(policy::allowed_peer(
             &config,
             &local,
             &public,
             endpoint.parse().unwrap()
         ));
-        assert!(!Server::allowed_peer(
+        assert!(!policy::allowed_peer(
             &config,
             &HashSet::new(),
             &HashSet::new(),
@@ -2795,7 +2803,7 @@ fn mapped_own_addresses_require_matching_live_endpoint_pairs() {
         "127.0.0.1:22",
         "203.0.113.7:22",
     ] {
-        assert!(!Server::allowed_peer(
+        assert!(!policy::allowed_peer(
             &config,
             &local,
             &public,
@@ -2843,14 +2851,14 @@ fn local_bridge_domain_excludes_host_services_and_other_networks() {
     .into();
     let ports = HashSet::from([49160]);
     for peer in ["127.64.1.2:49160", "127.127.255.255:49191"] {
-        assert!(Server::allowed_peer(
+        assert!(policy::allowed_peer(
             &config,
             &ports,
             &ports,
             peer.parse().unwrap()
         ));
     }
-    assert!(Server::allowed_peer(
+    assert!(policy::allowed_peer(
         &config,
         &ports,
         &ports,
@@ -2870,7 +2878,7 @@ fn local_bridge_domain_excludes_host_services_and_other_networks() {
         "[::ffff:127.64.1.2]:49160",
     ] {
         assert!(
-            !Server::allowed_peer(&config, &ports, &ports, peer.parse().unwrap()),
+            !policy::allowed_peer(&config, &ports, &ports, peer.parse().unwrap()),
             "{peer}"
         );
     }
@@ -2903,7 +2911,7 @@ fn own_public_addresses_stay_on_the_host_both_ways() {
     let public_to_local = HashMap::from([(51000, 41000)]);
     let local_to_public = HashMap::from([(41000, 51000)]);
     let target = |config: &Config, peer: &str| {
-        Server::own_local_target(config, &public_to_local, peer.parse().unwrap())
+        policy::own_local_target(config, &public_to_local, peer.parse().unwrap())
     };
     assert_eq!(
         target(&config, "203.0.113.7:51000"),
@@ -2923,7 +2931,7 @@ fn own_public_addresses_stay_on_the_host_both_ways() {
         expires: now + Duration::from_secs(60),
     }];
     let source = |permissions: &[Permission], from: &str| {
-        Server::own_public_source(
+        policy::own_public_source(
             &config,
             &local_to_public,
             permissions,
@@ -2963,32 +2971,32 @@ fn own_address_is_limited_to_live_relay_ports() {
     let mut config = Config::local(vec![1; 32]);
     config.relay_ip = "203.0.113.1".parse().unwrap();
     let mut ports = HashSet::from([50000]);
-    assert!(Server::allowed_peer(
+    assert!(policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "203.0.113.1:50000".parse().unwrap()
     ));
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "203.0.113.1:22".parse().unwrap()
     ));
     ports.clear();
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "203.0.113.1:50000".parse().unwrap()
     ));
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "10.0.0.1:50000".parse().unwrap()
     ));
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
@@ -3135,7 +3143,7 @@ fn ipv6_peers_are_global_unicast_without_embedded_or_translated_ipv4() {
     let none = HashSet::new();
     let allowed = |peer: &str| {
         let address = SocketAddr::new(peer.parse().unwrap(), 3478);
-        Server::allowed_peer(&config, &none, &none, address)
+        policy::allowed_peer(&config, &none, &none, address)
     };
     for peer in [
         "2606:4700::1111",
@@ -3186,18 +3194,18 @@ fn create_permission_accepts_port_zero_for_valid_peers_while_targets_still_requi
     // External IPv4/IPv6 peers admit port 0 for CreatePermission, never for Send/ChannelBind.
     for addr in ["100.128.0.7:0", "8.8.8.8:0"] {
         let addr: SocketAddr = addr.parse().unwrap();
-        assert!(Server::allowed_permission(&config, &none, &none, addr));
-        assert!(!Server::allowed_peer(&config, &none, &none, addr));
+        assert!(policy::allowed_permission(&config, &none, &none, addr));
+        assert!(!policy::allowed_peer(&config, &none, &none, addr));
     }
     let mut v6 = Config::local(vec![1; 32]);
     v6.relay_ip = "2a00:1450:4009::1".parse().unwrap();
     let v6_peer: SocketAddr = "[2606:4700::1111]:0".parse().unwrap();
-    assert!(Server::allowed_permission(&v6, &none, &none, v6_peer));
-    assert!(!Server::allowed_peer(&v6, &none, &none, v6_peer));
+    assert!(policy::allowed_permission(&v6, &none, &none, v6_peer));
+    assert!(!policy::allowed_peer(&v6, &none, &none, v6_peer));
 
     // Private, loopback (without opt-in), multicast, and unowned own-IP stay refused even at port 0.
     for addr in ["10.0.0.1:0", "127.0.0.1:0", "224.0.0.1:0", "0.0.0.0:0"] {
-        assert!(!Server::allowed_permission(
+        assert!(!policy::allowed_permission(
             &config,
             &none,
             &none,
@@ -3208,19 +3216,19 @@ fn create_permission_accepts_port_zero_for_valid_peers_while_targets_still_requi
     // Own public IP allows port 0 only while a live allocation port exists, and non-zero still
     // requires exact port ownership.
     config.relay_ip = "203.0.113.1".parse().unwrap();
-    assert!(!Server::allowed_permission(
+    assert!(!policy::allowed_permission(
         &config,
         &none,
         &none,
         "203.0.113.1:0".parse().unwrap()
     ));
-    assert!(Server::allowed_permission(
+    assert!(policy::allowed_permission(
         &config,
         &live,
         &none,
         "203.0.113.1:0".parse().unwrap()
     ));
-    assert!(!Server::allowed_permission(
+    assert!(!policy::allowed_permission(
         &config,
         &live,
         &none,
@@ -3236,25 +3244,25 @@ fn create_permission_accepts_port_zero_for_valid_peers_while_targets_still_requi
         advertised_port: 51000,
     }]);
     let pub_live = HashSet::from([51000]);
-    assert!(!Server::allowed_permission(
+    assert!(!policy::allowed_permission(
         &mapped,
         &none,
         &none,
         "127.0.0.1:0".parse().unwrap()
     ));
-    assert!(Server::allowed_permission(
+    assert!(policy::allowed_permission(
         &mapped,
         &live,
         &pub_live,
         "127.0.0.1:0".parse().unwrap()
     ));
-    assert!(Server::allowed_permission(
+    assert!(policy::allowed_permission(
         &mapped,
         &live,
         &pub_live,
         "127.0.0.2:0".parse().unwrap()
     ));
-    assert!(!Server::allowed_permission(
+    assert!(!policy::allowed_permission(
         &mapped,
         &live,
         &pub_live,
@@ -5022,4 +5030,290 @@ fn local_client_listener_enforces_auth_policy_and_bridges_hairpin_traffic() {
     allowed.store(false, Ordering::Release);
     server.revoke_unauthorised(Instant::now());
     assert_eq!(server.allocation_count(), 1);
+}
+
+#[test]
+fn the_routing_lookup_recognises_this_hosts_own_addresses() {
+    assert!(policy::routes_to_this_host("127.0.0.1".parse().unwrap()));
+    // The address this host would send from is one of its own, when it has a
+    // route at all. A documentation address never is.
+    let own = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
+        socket.connect("192.0.2.1:9")?;
+        socket.local_addr()
+    });
+    if let Ok(own) = own.map(|own| own.ip()) {
+        if !own.is_unspecified() {
+            assert!(policy::routes_to_this_host(own), "{own}");
+        }
+    }
+    assert!(!policy::routes_to_this_host("192.0.2.1".parse().unwrap()));
+}
+
+#[test]
+fn only_a_missing_route_rules_an_address_out() {
+    use std::io::ErrorKind;
+    for kind in [
+        ErrorKind::NetworkUnreachable,
+        ErrorKind::HostUnreachable,
+        ErrorKind::AddrNotAvailable,
+        ErrorKind::NetworkDown,
+    ] {
+        assert!(policy::no_route(kind), "{kind:?}");
+    }
+    // Running out of descriptors or memory, or being denied, answers nothing
+    // about the address, so the peer is refused.
+    for error in [
+        std::io::Error::from_raw_os_error(24),
+        ErrorKind::OutOfMemory.into(),
+        ErrorKind::PermissionDenied.into(),
+        ErrorKind::InvalidInput.into(),
+        ErrorKind::Other.into(),
+    ] {
+        assert!(!policy::no_route(error.kind()), "{error:?}");
+    }
+}
+
+#[test]
+fn only_public_addresses_that_are_not_the_relays_own_are_looked_up() {
+    let mut config = Config::local(vec![7; 32]);
+    config.relay_ip = "203.0.113.5".parse().unwrap();
+    config.advertised_ip = Some("198.51.100.5".parse().unwrap());
+    let needs = |config: &Config, ip: &str| policy::needs_host_check(config, ip.parse().unwrap());
+    assert!(needs(&config, "9.9.9.9"));
+    // The relay's own addresses are admitted per live port instead.
+    assert!(!needs(&config, "203.0.113.5"));
+    assert!(!needs(&config, "198.51.100.5"));
+    // Loopback is refused or explicitly allowed before any lookup.
+    assert!(!needs(&config, "127.0.0.1"));
+    config.local_peer_bridge = true;
+    assert!(!needs(&config, "9.9.9.9"));
+}
+
+#[test]
+fn a_peer_on_the_relay_hosts_own_address_is_refused() {
+    // One public address is declared to be the host's own. It is neither the
+    // relay address nor in a refused range, so only the lookup stands between
+    // an authenticated client and the host's own UDP services.
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    let mut server = bind_server(config);
+    server.host_probe = |ip| ip == "9.9.9.9".parse::<IpAddr>().unwrap();
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_nonblocking(true).unwrap();
+    client.connect(server.local_addr().unwrap()).unwrap();
+    let realm = server.config.realm.clone();
+    let user = format!("{}:host-check", unix_time() + 300);
+    let key = auth::key(
+        &user,
+        &realm,
+        &auth::credential(&server.config.secret, &user),
+    );
+    let nonce = server
+        .nonces
+        .issue(unix_time(), client.local_addr().unwrap().ip(), &realm);
+    // Sends one signed request and returns the reply's class and error code.
+    let mut number = 0u8;
+    let mut request = |server: &mut Server, method, attrs: &[(u16, Vec<u8>)]| {
+        number += 1;
+        let mut b = Builder::new(method, 0, [number; 12]);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (kind, value) in attrs {
+            b.attr(*kind, value);
+        }
+        client.send(&b.finish(Some(&key))).unwrap();
+        drive_until(server, |_| client.peek(&mut [0u8; 1024]).is_ok());
+        let mut reply = [0u8; 1024];
+        let n = client.recv(&mut reply).unwrap();
+        let reply = Message::parse(&reply[..n]).unwrap();
+        let code = reply
+            .attr(ERROR)
+            .map(|value| u16::from(value[2]) * 100 + u16::from(value[3]));
+        (reply.class, code)
+    };
+    let peer = |address: &str| {
+        let (bytes, len) = address_value(address.parse().unwrap(), &[0; 12]);
+        (PEER, bytes[..len].to_vec())
+    };
+    // XOR-PEER-ADDRESS for IPv4 depends on the cookie alone, so one encoding
+    // serves every transaction here.
+    let channel = |number: u16| (CHANNEL, vec![(number >> 8) as u8, number as u8, 0, 0]);
+
+    assert_eq!(
+        request(&mut server, ALLOCATE, &[(TRANSPORT, vec![17, 0, 0, 0])]),
+        (2, None)
+    );
+    assert_eq!(
+        request(&mut server, PERMISSION, &[peer("9.9.9.9:40000")]),
+        (3, Some(403))
+    );
+    // Port 0 asks about the address alone and is refused all the same.
+    assert_eq!(
+        request(&mut server, PERMISSION, &[peer("9.9.9.9:0")]),
+        (3, Some(403))
+    );
+    // One refused address refuses the whole request.
+    assert_eq!(
+        request(
+            &mut server,
+            PERMISSION,
+            &[peer("9.9.9.10:40000"), peer("9.9.9.9:40000")]
+        ),
+        (3, Some(403))
+    );
+    assert_eq!(
+        request(
+            &mut server,
+            CHANNEL_BIND,
+            &[channel(0x4000), peer("9.9.9.9:40000")]
+        ),
+        (3, Some(403))
+    );
+    let allocation = Client::Datagram(client.local_addr().unwrap());
+    assert!(server.allocations[&allocation].permissions.is_empty());
+    assert!(server.allocations[&allocation].channels.is_empty());
+
+    // Another public address is unaffected.
+    assert_eq!(
+        request(&mut server, PERMISSION, &[peer("9.9.9.10:40000")]),
+        (2, None)
+    );
+    assert_eq!(
+        request(
+            &mut server,
+            CHANNEL_BIND,
+            &[channel(0x4001), peer("9.9.9.11:40000")]
+        ),
+        (2, None)
+    );
+
+    // With no permission, a Send indication to the host's address is dropped.
+    let dropped = server.stats().dropped_packets;
+    let mut send = Builder::new(SEND, 1, [99; 12]);
+    send.address(PEER, "9.9.9.9:40000".parse().unwrap())
+        .attr(DATA, b"to the host itself");
+    client.send(&send.finish(None)).unwrap();
+    drive_until(&mut server, |server| {
+        server.stats().dropped_packets == dropped + 1
+    });
+}
+
+#[test]
+fn a_request_naming_too_many_addresses_gets_a_bounded_number_of_lookups() {
+    use std::sync::atomic::AtomicUsize;
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    let mut server = bind_server(config);
+    server.host_probe = |_| {
+        LOOKUPS.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = held.local_addr().unwrap();
+    let realm = server.config.realm.clone();
+    let user = format!("{}:lookups", unix_time() + 300);
+    let key = auth::key(
+        &user,
+        &realm,
+        &auth::credential(&server.config.secret, &user),
+    );
+    let nonce = server.nonces.issue(unix_time(), client.ip(), &realm);
+    let signed = |method, transaction: [u8; 12], attrs: &[(u16, Vec<u8>)]| {
+        let mut b = Builder::new(method, 0, transaction);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (kind, value) in attrs {
+            b.attr(*kind, value);
+        }
+        b.finish(Some(&key))
+    };
+    server.receive(
+        Client::Datagram(client),
+        client,
+        &signed(ALLOCATE, [1; 12], &[(TRANSPORT, vec![17, 0, 0, 0])]),
+    );
+    assert_eq!(server.allocation_count(), 1);
+    // More distinct public addresses than an allocation may hold, each named
+    // twice. The codec accepts at most 128 attributes in one message.
+    let peers: Vec<_> = (0..MAX_PEERS + 8)
+        .flat_map(|index| [index, index])
+        .map(|index| {
+            let address = SocketAddr::new(IpAddr::V4([9, 9, 8, index as u8].into()), 40_000);
+            let (bytes, len) = address_value(address, &[2; 12]);
+            (PEER, bytes[..len].to_vec())
+        })
+        .collect();
+    server.receive(
+        Client::Datagram(client),
+        client,
+        &signed(PERMISSION, [2; 12], &peers),
+    );
+    assert_eq!(LOOKUPS.load(Ordering::Relaxed), MAX_PEERS);
+    assert!(
+        server.allocations[&Client::Datagram(client)]
+            .permissions
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_store_counts_allocations_by_username_without_scanning() {
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.max_per_user = 2;
+    let mut server = bind_server(config);
+    let realm = server.config.realm.clone();
+    // One expiry for every username: two calls a second apart would otherwise
+    // name two different credentials.
+    let expiry = unix_time() + 300;
+    let held: Vec<_> = (0..5)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let allocate = |server: &mut Server, index: usize, label: &str| {
+        let client = held[index].local_addr().unwrap();
+        let user = format!("{expiry}:{label}");
+        let key = auth::key(
+            &user,
+            &realm,
+            &auth::credential(&server.config.secret, &user),
+        );
+        let nonce = server.nonces.issue(unix_time(), client.ip(), &realm);
+        let mut b = Builder::new(ALLOCATE, 0, [index as u8 + 1; 12]);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        b.attr(TRANSPORT, &[17, 0, 0, 0]);
+        server.receive(Client::Datagram(client), client, &b.finish(Some(&key)));
+        (Client::Datagram(client), user)
+    };
+    let (first, shared) = allocate(&mut server, 0, "shared");
+    let (second, _) = allocate(&mut server, 1, "shared");
+    let (third, _) = allocate(&mut server, 2, "shared");
+    let (_, other) = allocate(&mut server, 3, "other");
+    // The third exceeds the per-credential quota; another credential does not.
+    assert!(!server.allocations.contains_key(&third));
+    assert_eq!(server.allocations.user_count(&shared), 2);
+    assert_eq!(server.allocations.user_count(&other), 1);
+    assert_eq!(server.relay_metrics().user_quota_refusals, 1);
+
+    // A lease that has ended is dropped before the quota refuses a new one,
+    // without waiting for the sweep.
+    server
+        .allocations
+        .get_mut(&first)
+        .expect("first allocation")
+        .expires = Instant::now();
+    let (fourth, _) = allocate(&mut server, 4, "shared");
+    assert!(server.allocations.contains_key(&fourth));
+    assert!(!server.allocations.contains_key(&first));
+    assert_eq!(server.allocations.user_count(&shared), 2);
+
+    server.remove_allocation(second);
+    server.remove_allocation(fourth);
+    assert_eq!(server.allocations.user_count(&shared), 0);
+    assert!(!server.allocations.by_user.contains_key(&shared));
+    assert_eq!(server.allocations.user_count(&other), 1);
 }

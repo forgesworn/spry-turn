@@ -6,7 +6,7 @@ use chacha20::{
     cipher::{KeyIvInit, StreamCipher},
 };
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, digest::KeyInit};
 use sha2::Sha256;
 
 pub fn conversation_key(identity: &Identity, peer: &str) -> Result<[u8; 32]> {
@@ -51,7 +51,8 @@ pub(crate) fn seal(plaintext: &[u8], key: &[u8; 32], nonce: &[u8; 32]) -> Result
     ChaCha20::new_from_slices(&keys[..32], &keys[32..44])
         .map_err(|_| Refused::Key)?
         .apply_keystream(&mut ciphertext);
-    let mut mac = Hmac::<Sha256>::new_from_slice(&keys[44..]).map_err(|_| Refused::Key)?;
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&keys[44..]).map_err(|_| Refused::Key)?;
     mac.update(nonce);
     mac.update(&ciphertext);
     let mut payload = Vec::with_capacity(65 + ciphertext.len());
@@ -79,7 +80,8 @@ pub(crate) fn open(bytes: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     let nonce: &[u8; 32] = bytes[1..33].try_into().map_err(|_| Refused::Encoding)?;
     let keys = keys(key, nonce)?;
     let ciphertext = &bytes[33..bytes.len() - 32];
-    let mut mac = Hmac::<Sha256>::new_from_slice(&keys[44..]).map_err(|_| Refused::Key)?;
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&keys[44..]).map_err(|_| Refused::Key)?;
     mac.update(nonce);
     mac.update(ciphertext);
     mac.verify_slice(&bytes[bytes.len() - 32..])

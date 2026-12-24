@@ -111,8 +111,9 @@ cargo build --locked --release --features tls
 ```
 
 Provide your own PEM files and client-trusted certificate. The TLS listener
-is additional to the UDP/TCP listener. This initial server does not renew
-certificates or reload TLS files automatically.
+is additional to the UDP/TCP listener. The server does not renew
+certificates. It reads the files again when a renewal replaces them, so no
+restart is needed: see [the operator guide](operations.md#peer-policy-and-tls).
 
 ## Check the installation
 

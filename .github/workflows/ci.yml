@@ -26,10 +26,8 @@ jobs:
       - run: npm run check:docs
       - run: node tests/kithmoot-guard.mjs
       - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      # The compiler and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
       - name: Remap Linux build paths
         if: matrix.os == 'ubuntu-24.04'
         run: echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/spry-turn --remap-path-prefix=$HOME/.cargo=/cargo-home" >> "$GITHUB_ENV"
@@ -94,7 +92,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
         with:
           toolchain: "1.85"
-      - run: cargo check --locked --workspace --all-features
+      # Named explicitly: rust-toolchain.toml would otherwise select its own.
+      - run: cargo +1.85 check --locked --workspace --all-features
   # The release workflow ships x86_64-pc-windows-msvc executables. The
   # socket, browser and stress fixtures above are POSIX harnesses; this job
   # runs the Rust suite against the Windows release build.
@@ -107,9 +106,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
-        with:
-          toolchain: stable
+      # The compiler and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: cargo build --locked --release --workspace --features tls
       - run: cargo test --locked --workspace --all-features --no-fail-fast
         env:
@@ -123,11 +121,10 @@ jobs:
             netsh int ipv4 show excludedportrange "protocol=$protocol"
           done
   fuzz:
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [wire, portmap, link]
+    # One job builds the fuzz crate once and runs every target, so a change
+    # waits for one runner here instead of one per target.
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -135,5 +132,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
         with:
           toolchain: nightly-2025-12-05
-      - run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - run: python3 tests/fuzz.py --toolchain nightly-2025-12-05 --target ${{ matrix.target }} --seconds 30 --output .local/ci-fuzz-${{ matrix.target }}.json
+      - name: Restore cargo-fuzz
+        id: tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-nightly-2025-12-05-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo +nightly-2025-12-05 install cargo-fuzz --version 0.13.2 --locked
+      - name: Fuzz every target
+        run: |
+          failed=""
+          for target in wire portmap link policy relay stream access; do
+            echo "::group::$target"
+            python3 tests/fuzz.py --toolchain nightly-2025-12-05 --target "$target" --seconds 30 \
+              --output ".local/ci-fuzz-$target.json" || failed="$failed $target"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "Targets that did not complete:$failed"
+            exit 1
+          fi

@@ -531,7 +531,7 @@ fn private_http_proofs_cannot_be_replayed_to_a_node_with_the_same_local_hostname
 
 #[test]
 fn public_credentials_are_off_by_default_and_unlinkable_when_on() {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, Mac, digest::KeyInit};
     let mut authority = fixture();
     assert!(!authority.config.public);
     let body = json!({"v":1});
@@ -565,9 +565,10 @@ fn public_credentials_are_off_by_default_and_unlinkable_when_on() {
             .unwrap();
         assert!(label.len() == 24 && label.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(labels.insert(label.to_owned()));
-        let mut mac =
-            Hmac::<sha1::Sha1>::new_from_slice(b"synthetic-test-secret-not-for-deployment")
-                .unwrap();
+        let mut mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(
+            b"synthetic-test-secret-not-for-deployment",
+        )
+        .unwrap();
         mac.update(username.as_bytes());
         assert_eq!(
             issued["credential"],

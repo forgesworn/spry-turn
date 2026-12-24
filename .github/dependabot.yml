@@ -1,5 +1,6 @@
-# Workflow actions are pinned by commit, the container base images by digest
-# and the crates by exact version, so none of them moves by itself. Dependabot
+# Workflow actions are pinned by commit, the container base images by digest,
+# the crates by exact version and the compiler by release, so none of them
+# moves by itself. Dependabot
 # proposes each update as a pull request that CI checks, and nothing here
 # merges one automatically: each bump is still a reviewed change. For crates
 # this replaces finding out from a red audit run.
@@ -55,3 +56,17 @@ updates:
         update-types: ["patch", "minor", "major"]
       cargo-minor:
         update-types: ["patch", "minor"]
+      # Every remaining bump is a major one. Ungrouped, Dependabot updated one
+      # directory at a time, which left `fuzz/Cargo.lock` stale and failed the
+      # fuzz jobs of bumps that were otherwise green. This keeps one pull
+      # request for each crate and has it update every lockfile above.
+      cargo-major:
+        group-by: dependency-name
+        update-types: ["major"]
+  # rust-toolchain.toml pins the compiler that CI and releases build with.
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore

@@ -3,7 +3,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, digest::KeyInit};
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use std::net::IpAddr;
@@ -11,7 +11,8 @@ use std::net::IpAddr;
 type HmacSha1 = Hmac<Sha1>;
 
 pub fn credential(secret: &[u8], username: &str) -> String {
-    let mut mac = HmacSha1::new_from_slice(secret).expect("HMAC accepts any key length");
+    let mut mac =
+        <HmacSha1 as KeyInit>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(username.as_bytes());
     STANDARD.encode(mac.finalize().into_bytes())
 }
@@ -143,7 +144,7 @@ pub struct Nonces {
 impl Nonces {
     /// The embedding host supplies cryptographically random key material.
     pub fn from_key(key: [u8; 32]) -> Self {
-        let mac = HmacSha1::new_from_slice(&key).expect("fixed HMAC key");
+        let mac = <HmacSha1 as KeyInit>::new_from_slice(&key).expect("fixed HMAC key");
         let mut derive = mac.clone();
         derive.update(b"spry-turn nonce check");
         let derived = derive.finalize().into_bytes();

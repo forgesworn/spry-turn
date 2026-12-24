@@ -4,6 +4,8 @@
 #[cfg(feature = "turn")]
 pub mod auth;
 pub mod limits;
+#[cfg(feature = "tls")]
+pub mod tls;
 #[cfg(all(feature = "runtime", feature = "turn"))]
 pub mod turn;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]

@@ -1,4 +1,6 @@
 .git
 .local
 target
+# The image builds with the digest-pinned compiler in the Dockerfile.
+rust-toolchain.toml
 **/*.rs.bk

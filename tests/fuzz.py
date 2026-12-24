@@ -85,6 +85,86 @@ def link_seeds():
     )]
 
 
+def policy_seeds():
+    # Options, relay IPv4, advertised IPv4, sixteen address bytes, which form
+    # of the address to test, a port, then bound and advertised port pairs.
+    def seed(options, choice, address, port=40_000, pairs=()):
+        head = (bytes([options, 203, 0, 113, 5, 198, 51, 100, 5]) + bytes(address).ljust(16, b"\0")
+                + bytes([choice]) + port.to_bytes(2, "big"))
+        return head + b"".join(a.to_bytes(2, "big") + b.to_bytes(2, "big") for a, b in pairs)
+    addresses = ((11, 22, 33, 44), (10, 0, 0, 1), (127, 0, 0, 1), (127, 64, 0, 9), (100, 64, 0, 1),
+                 (169, 254, 1, 1), (224, 0, 0, 1), (0, 0, 0, 0), (192, 0, 2, 1),
+                 (0x20, 0x01, 0x0d, 0xb8) + (0,) * 11 + (1,), (0x26, 0x06) + (0,) * 13 + (1,))
+    values = [seed(options, choice, address)
+              for options in (0, 1, 2, 4 | 32) for choice in (0, 1) for address in addresses]
+    values += [seed(1, choice, (11, 22, 33, 44)) for choice in range(4, 9)]
+    values += [seed(options, choice, (0,) * 4, port, ((40_000, 50_000),))
+               for options in (0, 1, 1 | 8) for choice in (2, 3) for port in (0, 40_000, 50_000, 9)]
+    return values
+
+
+def relay_seeds():
+    # One byte chooses the operation (low four bits), the client (next two)
+    # and a variation; fuzz/fuzz_targets/relay.rs reads what follows it.
+    def op(kind, client=0, other=0, *rest):
+        return bytes([kind | client << 4 | other << 6, *rest])
+    allocate = lambda client=0: op(0, client, 0, 0, 0, 0)
+    permit = lambda client=0, peer=0: op(3, client, 0, 0, peer)
+    bind = lambda client=0, peer=0: op(5, client, 0, 0, peer)
+    send = lambda client=0, peer=0: op(6, client, 0, peer, 4) + b"data"
+    channel = lambda client=0: op(8, client, 0, 0, 4) + b"data"
+    back = lambda client=0: op(9, client, 0, 0, 4) + b"back"
+    wait = lambda step: op(11, 0, 0, step)
+    binding = packet(1, [], tid=bytes(12))
+    return [
+        allocate() + permit() + bind() + send() + channel() + back(),
+        allocate() + op(0, 0, 0, 16, 0, 0) + op(0, 0, 0, 3, 40, 0) + op(0, 0, 0, 4, 0, 2),
+        allocate() + op(2, 0, 0, 75) + wait(4 | 8) + op(2, 0, 0, 0) + allocate(),
+        allocate() + allocate(1) + allocate(2) + allocate(3) + op(0, 2, 1, 0, 0, 0),
+        allocate() + allocate(1) + permit(0, 4) + permit(1, 3) + send(0, 4) + op(10, 1) + back(1),
+        allocate() + b"".join(permit(0, peer) for peer in range(5, 16)) + bind(0, 6) + send(0, 9),
+        allocate() + permit() + bind() + wait(3) + channel() + wait(5) + channel() + wait(7 | 8),
+        allocate() + op(12, 0, 0, len(binding)) + binding + op(15) + op(14, 0, 0, 1) + op(14, 0, 0, 8),
+        allocate() + op(13, 0, 1, 2, 0, 1, 0, 0x0c, 4) + bytes([0x40, 1, 0, 0])
+        + op(13, 0, 0, 1, 1, 0x80, 0x22, 3) + b"abc",
+        allocate() + op(5, 0, 0, 0x80, 0x50, 0, 0) + op(5, 0, 0, 0, 1) + op(5, 0, 0, 1, 0)
+        + op(8, 0, 1, 0, 2) + b"xy",
+    ]
+
+
+def stream_seeds():
+    # Two bytes choose where the stream is cut into pieces; the rest is sent.
+    binding = packet(1, [], tid=bytes(range(12)))
+    allocate = packet(3, [(TRANSPORT, b"\x11\0\0\0")], tid=bytes(12))
+    indication = packet(6, [(PEER, b"\0\x01\0\0" + bytes(4))], tid=bytes(12))
+    indication = bytes([indication[0], indication[1] | 0x10]) + indication[2:]
+    channel = b"\x40\x01\0\x05hello\0\0\0"
+    streams = (binding, binding * 3, allocate + binding, channel + binding, indication + binding,
+               binding[:19], binding + b"\x80\0\0\0", binding + b"\0\x01\xff\xfc" + bytes(16),
+               b"\x40\x01\xff\xfd" + bytes(64), binding * 70, allocate * 5 + channel * 5 + binding)
+    return [bytes(cut) + stream for stream in streams for cut in ((0, 0), (6, 0), (255, 255))]
+
+
+def access_seeds():
+    # The first line sets options; each later line is one step with a JSON
+    # body. fuzz/fuzz_targets/access.rs describes the steps and placeholders.
+    pair = ('o0 {"v":1}', 'a1 {"code":"$code"}', 'a7 {"pairing":"$pair","scope":"$scope"}')
+    flows = (
+        pair + ('ab {"grant":"$grant"}', 'ab! {"grant":"$grant"}', "x $grant", "o2 {}", "o5 {}"),
+        pair + ('a9 {"v":1,"pairing":"$pair","grant":"$grant","add":["$b"],"seal":true,"revision":1}',
+                'bb {"grant":"$grant"}', 'ba {"v":1,"grant":"$grant","add":["$c"]}',
+                'cb! {"grant":"$grant"}', 'ab {"grant":"$grant"}',
+                'a9 {"v":1,"pairing":"$pair","grant":"$grant","remove":["$b"],"revision":2}'),
+        pair + ('a8 {"pairing":"$pair","grant":"$grant"}', 'ab {"grant":"$grant"}',
+                'a4 {"id":"$pair"}', 'a7 {"pairing":"$pair","scope":"$scope"}'),
+        pair + ('o3 {"id":"$pair"}', 'ab {"grant":"$grant"}', "t2592001", 'o6 {"id":"$scope"}'),
+        ('b0 {"v":1}', 'b2 {}', 'b3 {"id":"$pair"}', 'a1 {"code":"' + "A" * 43 + '"}', "a/v1/none {}"),
+        ("s000 {}", "s13b {}", "s250 {}", "s080 {}", "h Nostr e30=", "r 192.0.2.1", 'p {"v":1}'),
+    )
+    return ["\n".join((options,) + flow).encode()
+            for flow in flows for options in ("", "p", "r", "fv", "u")]
+
+
 # Each target binds the sources whose hashes its receipt records.
 TARGETS = {
     "wire": {
@@ -107,6 +187,37 @@ TARGETS = {
         + ("crates/spry-link/Cargo.toml",),
         "limits": "Event, advert, card, pairing link and NIP-44 payload parsing in process with a "
                   "generated key; no relays, sessions or independent security review.",
+    },
+    "policy": {
+        "seeds": policy_seeds, "max_len": 256,
+        "sources": ("src/turn.rs", "src/turn/policy.rs", "Cargo.toml"),
+        "limits": "Peer address policy as a pure function, against a separate address table; the "
+                  "routing lookup for the host's own addresses is not exercised. No independent "
+                  "security review.",
+    },
+    "relay": {
+        "seeds": relay_seeds, "max_len": 4096,
+        "sources": ("src/lib.rs", "src/limits.rs", "src/wire.rs", "src/auth.rs", "src/turn.rs",
+                    "src/turn/policy.rs", "src/turn/slots.rs", "src/turn/fuzzing.rs", "Cargo.toml"),
+        "limits": "Authenticated UDP requests, relaying and lease expiry through the relay's own "
+                  "handler on loopback sockets with generated credentials; no TCP or TLS clients, "
+                  "public peers, event loop timing, RFC conformance proof or independent security "
+                  "review.",
+    },
+    "stream": {
+        "seeds": stream_seeds, "max_len": 32_768,
+        "sources": ("src/lib.rs", "src/limits.rs", "src/wire.rs", "src/turn.rs", "src/turn/slots.rs",
+                    "Cargo.toml"),
+        "limits": "TCP stream framing for one loopback client without credentials, against a "
+                  "reference reading; no allocation, relayed ChannelData, TLS or independent "
+                  "security review.",
+    },
+    "access": {
+        "seeds": access_seeds, "max_len": 16_384,
+        "sources": ("crates/spry-access/src/lib.rs", "crates/spry-access/Cargo.toml", "src/auth.rs"),
+        "limits": "Pairing, grant, device registration, vouching, credential and request proof rules "
+                  "in process with generated keys and no state file; no HTTP host, persistence or "
+                  "independent security review.",
     },
 }
 
@@ -189,12 +300,14 @@ def main():
                "-timeout=5", f"-rss_limit_mb={args.rss_limit_mb}", "-print_final_stats=1",
                f"-artifact_prefix={artifacts}{os.sep}"]
     started = time.monotonic()
+    stale_lock = False
     with log.open("w") as stream:
         try:
             # Reject a stale lock before cargo-fuzz builds the isolated project.
             status = run_bounded(["cargo", f"+{args.toolchain}", "metadata", "--locked",
                                   "--format-version", "1", "--manifest-path", "fuzz/Cargo.toml"],
                                  root, stream, timeout=30, quiet=True)
+            stale_lock = status != 0
             if status == 0:
                 status = run_bounded(command, root, stream, timeout=args.seconds + 600)
         except KeyboardInterrupt:
@@ -231,6 +344,17 @@ def main():
     print(json.dumps(receipt, indent=2))
     if not receipt["completed"]:
         print(f"Fuzzing did not complete; inspect the ignored .local/fuzz/{args.target}.log and artifacts.")
+        if "INFO: Seed:" not in content:
+            # The fuzzer never started, so the log holds only what cargo and
+            # the compiler said. A CI runner is gone before anyone can open
+            # it. Once the fuzzer has run, its log can quote a failing input
+            # and stays out of public output: run this command again locally.
+            print("The fuzzer did not start. The log ends:")
+            print("\n".join(content.splitlines()[-40:]))
+        if stale_lock:
+            print("fuzz/Cargo.lock no longer matches the manifests it resolves, usually because a "
+                  "dependency of the relay moved. `cargo fetch --manifest-path fuzz/Cargo.toml` "
+                  "rewrites it.")
         raise SystemExit(1)
 
 

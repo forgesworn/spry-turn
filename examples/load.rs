@@ -60,7 +60,9 @@ impl Client {
             if roots.is_empty() {
                 return Err(io::Error::other("empty TLS trust store"));
             }
-            let config = rustls::ClientConfig::builder()
+            let config = rustls::ClientConfig::builder_with_provider(spry_turn::tls::provider())
+                .with_safe_default_protocol_versions()
+                .map_err(io::Error::other)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let connection = rustls::ClientConnection::new(

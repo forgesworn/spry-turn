@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+- Refuse a peer on one of the relay host's own public addresses. A host with
+  several public addresses has some that are neither its relay address nor in
+  a refused range, and a permission for one let a client with valid
+  credentials reach the host's own UDP services. CreatePermission and
+  ChannelBind now answer 403 for any public address the host would deliver to
+  itself, found by one routing lookup that sends nothing. A lookup that
+  cannot be made, for instance with no descriptor left, refuses the address.
+  This is on by default with no option. The relay and advertised addresses
+  keep their existing rule: live allocations' ports only.
+- Serve a renewed TLS certificate without a restart. `spry-turn serve` reads
+  `--tls-cert` and `--tls-key` again within five seconds of a change, and the
+  embedded relay of `spry-node` when a connection arrives. New connections get
+  the new certificate and open ones are untouched. Files that do not load or
+  match are refused and the previous certificate stays in use. Library hosts
+  get the same from `tls::CertificateFiles`.
+- Add `spry-turn serve --stats-interval SECONDS`, off by default: one stderr
+  line of the aggregate `relay_metrics()` counters at that interval, with no
+  address, username or peer.
+- Count allocations for each credential as they are made and removed. An
+  Allocate no longer scans every allocation for expired leases and the
+  caller's total; expired leases are still dropped before a quota or a relay
+  port is refused.
+- `allowed_external_ip` now refuses IPv4 loopback itself. Peer decisions do
+  not change: loopback was already settled before that rule is reached.
+- Move the peer address policy into `turn::policy` as functions of the
+  configuration and live relay ports, with one path for permissions and peers,
+  and the slot tables and allocation store into their own module.
+- Pin the compiler in `rust-toolchain.toml` (1.100.1), so local builds, CI
+  and released executables use one version, and let Dependabot propose its
+  updates. The 1.85 minimum is unchanged and still checked.
+- Add four fuzz targets: the peer policy against a separate address table,
+  authenticated requests with relaying and lease expiry through the relay's
+  own handler, TCP stream framing against a reference reading, and the pairing
+  and access authority. CI runs all seven targets in one job, and a weekly
+  workflow runs each for ten minutes with a seed that changes every run.
+- Build with rustls 0.23.49 as well as 0.23.46: TLS configurations name their
+  crypto provider, in `tls::provider()`, instead of using the builder that
+  release deprecates. The provider is still *ring*, which rustls now marks
+  deprecated for having no post-quantum key exchange.
+- Build with the RustCrypto 0.11 generation (`hmac` 0.13, `sha1` and `sha2`
+  0.11, `hkdf` 0.13, `chacha20` 0.10) as well as the pinned one: HMAC keys are
+  set through `KeyInit`, which both provide. No pin changes here.
+- Group major cargo updates by dependency across the root and fuzz lockfiles.
+  Ungrouped, each updated one directory and left `fuzz/Cargo.lock` behind,
+  which failed every fuzz job.
+
 ## 0.5.7 (24 December 2026)
 
 Public MIT prerelease through the existing native executable, Android library
