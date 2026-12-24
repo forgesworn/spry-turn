@@ -139,7 +139,11 @@ cargo build --release --features tls
 
 Use a certificate trusted by the intended clients. Local tests generate
 temporary certificates and test trust separately from public deployment.
-The process has no certificate renewal or TLS file watcher yet.
+The relay reads both files again when they change and serves the new
+certificate to connections that start after that, within a few seconds and
+without a restart. Files that do not load or match are refused and the
+previous certificate stays in use. Issuing and renewing it remains the
+operator's job.
 
 ## Embed
 

@@ -172,7 +172,11 @@ cargo build --release --features tls
 
 Use a certificate trusted by the intended clients. Local tests generate
 temporary certificates and test trust separately from public deployment.
-The process has no certificate renewal or TLS file watcher yet.
+The relay reads both files again when they change and serves the new
+certificate to connections that start after that, within a few seconds and
+without a restart. Files that do not load or match are refused and the
+previous certificate stays in use. Issuing and renewing it remains the
+operator's job.
 
 ## Embed
 
@@ -457,8 +461,9 @@ cargo build --locked --release --features tls
 ```
 
 Provide your own PEM files and client-trusted certificate. The TLS listener
-is additional to the UDP/TCP listener. This initial server does not renew
-certificates or reload TLS files automatically.
+is additional to the UDP/TCP listener. The server does not renew
+certificates. It reads the files again when a renewal replaces them, so no
+restart is needed: see [the operator guide](https://github.com/forgesworn/spry-turn/blob/main/docs/operations.md#peer-policy-and-tls).
 
 ## Check the installation
 
@@ -1066,7 +1071,7 @@ Source: [src/turn.rs](https://github.com/forgesworn/spry-turn/blob/main/src/turn
 | `bytes_per_second` | `67108864`, aggregate byte rate per allocation across both directions |
 | `aggregate_bytes_per_second` | `None`; `Some(rate)` (non-zero) also limits payload bytes per second across every allocation together, after the per-allocation limit |
 | `credential_authorizer` | `None`; an optional `CredentialAuthorizer` callback for live host-owned username admission. Denial refuses Allocate/Refresh and payload forwarding and removes existing allocations. The callback must be bounded, prompt and deny when its state is unavailable |
-| `tls` | `None`; with `tls`, an optional address and `Arc<rustls::ServerConfig>` |
+| `tls` | `None`; with `tls`, an optional address and `Arc<rustls::ServerConfig>`. `tls::CertificateFiles::load_renewing(certificate, key)` builds one from PEM files that serves a renewed certificate without a restart, checking the files when a connection arrives; `tls::CertificateFiles::load` returns the files as well, for a host that calls `refresh()` from its own loop |
 
 `Server::bind(config)` validates configuration and binds listeners. Realm
 must contain 1–128 bytes, relay bind IP must be concrete and numeric limits
@@ -1828,7 +1833,7 @@ step below; installing software must not open or publish a service silently.
 | Relay sockets | Choose `--relay-ports FIRST:LAST`; allow inbound peer UDP on that range at the host and provider firewall, with required outbound UDP and return traffic |
 | NAT | If used, configure one-to-one address translation and preserve relay ports; `--public-ip` changes the advertised address only |
 | Certificate | Supply a currently valid chain trusted by the intended clients, with the DNS name used in their `turns:` URI covered by the certificate; keep its private key on the operator node |
-| Renewal | Arrange issuance, renewal and an operator-controlled restart; files are read at startup and active allocations are lost on restart |
+| Renewal | Arrange issuance and renewal, and replace both files together; the relay reads changed files again within seconds and needs no restart |
 | Readiness | Check authenticated Allocate, permitted bidirectional traffic and trusted TLS from an independent network, including a client with UDP blocked; a listening TCP socket is insufficient |
 | Retention | Read back process-manager, container, host, crash-dump and hosting-provider logging; lack of a payload/access-log writer in Spry does not disable these |
 
@@ -1992,8 +1997,9 @@ runner's descriptor limit applies only to its own child processes.
 
 Private, loopback, link-local and multicast peers are blocked by default.
 An IPv6 instance relays only to global unicast addresses (`2000::/3`), and
-within that refuses `2001::/23` (including Teredo), the documentation ranges
-`2001:db8::/32` and `3fff::/20`, and 6to4 `2002::/16`. This also refuses IPv4-mapped and IPv4-compatible
+within that refuses `2001::/23` (including Teredo), the documentation range
+`2001:db8::/32`, 6to4 `2002::/16`, and `3ff0::/12`, which holds the
+documentation range `3fff::/20` and has no other assignment. This also refuses IPv4-mapped and IPv4-compatible
 addresses and the NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, which a
 translator would turn into IPv4 destinations. A network-specific NAT64 prefix
 inside an operator's own global range cannot be recognised: do not give an
@@ -2004,10 +2010,33 @@ Do not relax peer restrictions to work around a reachability problem.
 Two allocations on the same relay reach each other by their advertised
 addresses without the router: see [Mapped ports](https://github.com/forgesworn/spry-turn/blob/main/docs/mapped-ports.md).
 
+A host with several public addresses, which is ordinary with IPv6, has
+addresses that are neither its relay address nor in a refused range. A peer
+there would let a client with valid credentials reach the host's own UDP
+services from a local source address. CreatePermission and ChannelBind
+therefore refuse, with 403, any public address the host would deliver to
+itself. The relay asks the system's routing table once for each new address
+in such a request and sends nothing to do so. If the lookup itself cannot be
+made, for instance because the process has no descriptor left, the address is
+refused. The relay and advertised addresses are not looked up: they stay
+reachable on live allocations' ports only. There is no option to turn this
+off. The check sees the host the relay
+runs on: a relay in a container with its own network namespace does not see
+the addresses of the machine around it.
+
 TLS requires `--features tls`, an explicit listener and operator-provided
 PEM certificate/key files. Use a certificate trusted by the intended
-clients. There is no automatic renewal or file reload; replacement needs
-an operator-managed restart, which loses active state. Local browser tests
+clients. The relay does not renew a certificate, but it serves a renewed one
+without a restart: `spry-turn serve` compares both files' size and
+modification time every five seconds and reads them again when either has
+changed, and the embedded relay of `spry-node` does the same when a
+connection arrives. Connections that start afterwards get the new
+certificate; open ones and their allocations are untouched. Files that are
+missing, unreadable or do not match each other are refused, the previous
+certificate stays in use, and `spry-turn serve` says so once on stderr. Replace
+the two files together, for example by writing new files and renaming them
+into place, so that the relay is not left waiting between one file and the
+other. Local browser tests
 bypass trust for their generated certificate and do not qualify public PKI.
 
 TLS protects client-to-relay transport. It does not turn arbitrary forwarded
@@ -2019,6 +2048,12 @@ The CLI runs in the foreground and emits startup/errors to stderr. It has
 no daemonisation, HTTP health endpoint, admin UI, per-client access log or
 recording feature. An embedding host can read aggregate `Server::stats()`
 and `allocation_count()`; no remote metrics exporter is included.
+
+`spry-turn serve --stats-interval SECONDS` (1 to 86,400, off by default)
+writes one line to stderr at that interval: `spry-turn stats ` followed by a
+JSON object holding the counters of `relay_metrics()`. They are totals and
+gauges for the whole relay. The line contains no address, username, peer or
+payload, and nothing is written between intervals.
 
 Use the operator's process supervision and restrictive environment/file
 permissions. Stop a local instance with Ctrl-C. Restart closes existing
@@ -4810,6 +4845,54 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
 
 # Changelog
 
+## Unreleased
+
+- Refuse a peer on one of the relay host's own public addresses. A host with
+  several public addresses has some that are neither its relay address nor in
+  a refused range, and a permission for one let a client with valid
+  credentials reach the host's own UDP services. CreatePermission and
+  ChannelBind now answer 403 for any public address the host would deliver to
+  itself, found by one routing lookup that sends nothing. A lookup that
+  cannot be made, for instance with no descriptor left, refuses the address.
+  This is on by default with no option. The relay and advertised addresses
+  keep their existing rule: live allocations' ports only.
+- Serve a renewed TLS certificate without a restart. `spry-turn serve` reads
+  `--tls-cert` and `--tls-key` again within five seconds of a change, and the
+  embedded relay of `spry-node` when a connection arrives. New connections get
+  the new certificate and open ones are untouched. Files that do not load or
+  match are refused and the previous certificate stays in use. Library hosts
+  get the same from `tls::CertificateFiles`.
+- Add `spry-turn serve --stats-interval SECONDS`, off by default: one stderr
+  line of the aggregate `relay_metrics()` counters at that interval, with no
+  address, username or peer.
+- Count allocations for each credential as they are made and removed. An
+  Allocate no longer scans every allocation for expired leases and the
+  caller's total; expired leases are still dropped before a quota or a relay
+  port is refused.
+- `allowed_external_ip` now refuses IPv4 loopback itself. Peer decisions do
+  not change: loopback was already settled before that rule is reached.
+- Move the peer address policy into `turn::policy` as functions of the
+  configuration and live relay ports, with one path for permissions and peers,
+  and the slot tables and allocation store into their own module.
+- Pin the compiler in `rust-toolchain.toml` (1.100.1), so local builds, CI
+  and released executables use one version, and let Dependabot propose its
+  updates. The 1.85 minimum is unchanged and still checked.
+- Add four fuzz targets: the peer policy against a separate address table,
+  authenticated requests with relaying and lease expiry through the relay's
+  own handler, TCP stream framing against a reference reading, and the pairing
+  and access authority. CI runs all seven targets in one job, and a weekly
+  workflow runs each for ten minutes with a seed that changes every run.
+- Build with rustls 0.23.49 as well as 0.23.46: TLS configurations name their
+  crypto provider, in `tls::provider()`, instead of using the builder that
+  release deprecates. The provider is still *ring*, which rustls now marks
+  deprecated for having no post-quantum key exchange.
+- Build with the RustCrypto 0.11 generation (`hmac` 0.13, `sha1` and `sha2`
+  0.11, `hkdf` 0.13, `chacha20` 0.10) as well as the pinned one: HMAC keys are
+  set through `KeyInit`, which both provide. No pin changes here.
+- Group major cargo updates by dependency across the root and fuzz lockfiles.
+  Ungrouped, each updated one directory and left `fuzz/Cargo.lock` behind,
+  which failed every fuzz job.
+
 ## 0.5.7 (24 December 2026)
 
 Public MIT prerelease through the existing native executable, Android library
@@ -5546,7 +5629,13 @@ coarse RSS samples do not prove absence of leaks or WAN acceptance.
 Python orchestrates independent test sockets and browser fixtures; the
 shipping server, library and socket load generator are Rust.
 
-For coverage-guided ASan parser/auth fuzzing:
+`rust-toolchain.toml` pins the compiler that CI and the released executables
+use; rustup installs it on first use. Dependabot proposes its updates. The
+minimum supported version stays 1.85 and has its own CI job. The container
+image is built with the compiler image named in `Dockerfile`, pinned there by
+digest.
+
+For coverage-guided ASan fuzzing:
 
 ```sh
 rustup toolchain install nightly-2025-12-05 --profile minimal
@@ -5555,11 +5644,15 @@ python3 tests/fuzz.py --toolchain nightly-2025-12-05 --seconds 300 \
   --output .local/fuzz/receipt.json
 ```
 
-The isolated [fuzz target](https://github.com/forgesworn/spry-turn/blob/main/fuzz/README.md) has no effect on shipping
+The isolated [fuzz crate](https://github.com/forgesworn/spry-turn/blob/main/fuzz/README.md) has no effect on shipping
 dependencies and reuses the checkout's `target/`. Its corpus and logs stay
-under ignored `.local/fuzz/`. Pass `--target portmap` or `--target link` for
-the gateway-reply and Nostr-event parsers. CI runs a bounded 30-second
-campaign for each target; longer manual runs are separate evidence. Test the actual KithMoot application with
+under ignored `.local/fuzz/`. `--target` chooses one of seven targets:
+`wire` (the default), `portmap`, `link`, `policy`, `relay`, `stream` and
+`access`. CI runs a bounded 30-second campaign for each on every change, and
+the `fuzz` workflow runs each for ten minutes weekly with a new seed; longer
+manual runs are separate evidence. A fuzzer's log can quote an input that
+crashes a relay, so CI prints none of it: repeat a failing run locally with
+the same `--seed`. Test the actual KithMoot application with
 the [operator acceptance runner](https://github.com/forgesworn/spry-turn/blob/main/docs/kithmoot-acceptance.md).
 
 For WASM build and actual execution, use [the API commands](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#wasm-build).
