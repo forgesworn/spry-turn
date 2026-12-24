@@ -114,6 +114,20 @@ succeeded end to end across the internet over UDP and TCP, whereas
 direct-peer-to-relay permissions fail closed on that route. This bounded
 observation does not establish sustained renewal, VPN reconnect, sleep/wake or
 kill-switch behaviour.
+
+In `v0.5.6`, `spry-node supervised --map-ports --gateway 10.2.0.1` on the same
+macOS `utun` setup acquired four Proton NAT-PMP allocation ports plus two
+listener ports, served the encrypted `spry:` control channel, and sustained
+70-second KithMoot WebRTC calls between external guests over UDP and TCP across
+Proton's 60-second lease renewal boundary. On macOS, however, a host route
+sends same-host packets addressed to the tunnel IP (`10.2.0.2`) down `utun`
+rather than through loopback, and Proton does not hairpin outbound tunnel
+packets back to its exit IP. Configuring `--local-listen` / `--local-listen-port`
+opens an optional loopback (`127.0.0.1`) client listener for the host app while
+keeping `allow_loopback_peers` disabled and keeping guest `urls` purely public;
+same-host traffic bridges to external guests via in-process own-allocation
+hairpinning. VPN disconnect/reconnect, sleep/wake and Android checks remain
+separate gates.
 The current public Nostr advert format and private ULA access profile also need
 explicit compatible adapters before describing a dynamic desktop endpoint.
 

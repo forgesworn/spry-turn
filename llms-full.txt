@@ -4,7 +4,7 @@
 
 Needs: Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
-Version 0.5.6. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
+Version 0.5.7. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
 
@@ -360,7 +360,7 @@ cd spry-turn
 ```
 
 Source is the portable installation path. Cargo and npm publication are
-disabled. The public v0.5.6 GitHub prerelease carries both executables
+disabled. The public v0.5.7 GitHub prerelease carries both executables
 (`spry-turn` and `spry-node`) for macOS arm64, Windows x64 (unsigned) and
 Linux x64 and arm64, the Android library, the exact source,
 `release-manifest.json` and `SHA256SUMS`; see
@@ -368,7 +368,7 @@ Linux x64 and arm64, the Android library, the exact source,
 it in an empty directory:
 
 ```sh
-gh release download v0.5.6 --repo forgesworn/spry-turn
+gh release download v0.5.7 --repo forgesworn/spry-turn
 shasum -a 256 -c SHA256SUMS
 ```
 
@@ -377,9 +377,10 @@ attestation; check one with
 `gh attestation verify <file> --repo forgesworn/spry-turn`. Releases up to
 v0.4.2 have checksums only.
 
-[Download v0.5.6](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.6).
+[Download v0.5.7](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.7).
 WASM is a source build.
-The older [v0.5.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.5),
+The older [v0.5.6](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.6),
+[v0.5.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.5),
 [v0.5.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.4),
 [v0.5.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.3),
 [v0.5.2](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.2),
@@ -1020,7 +1021,7 @@ Canonical source: [docs/api.md](https://github.com/forgesworn/spry-turn/blob/mai
 
 # Rust and WASM API reference
 
-Version 0.5.6. Source is authoritative; there is no published crates.io,
+Version 0.5.7. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -1050,6 +1051,7 @@ Source: [src/turn.rs](https://github.com/forgesworn/spry-turn/blob/main/src/turn
 | Field | Default and purpose |
 |---|---|
 | `listen` | `127.0.0.1:3478`, shared UDP/TCP listening address |
+| `local_listen` | `None`; optional loopback-only UDP/TCP listener (`127.0.0.1:<port>` or `[::1]:<port>`) for same-host clients when `listen` binds a tunnel or translated interface |
 | `relay_ip` | `127.0.0.1`, local bind address of UDP peer sockets |
 | `relay_port_range` | `None` for OS ephemeral ports, or `Some((first, last))` for an inclusive nonzero UDP relay range with no fallback |
 | `relay_port_mappings` | `None`; optional 1–1024 exact `RelayPortMapping` local/public UDP pairs, excluding range mode; see [mapped ports](https://github.com/forgesworn/spry-turn/blob/main/docs/mapped-ports.md) |
@@ -1076,6 +1078,7 @@ loopback-only listener; embedding hosts must enforce the same policy.
 |---|---|
 | `Server::bind(config: Config)` | `io::Result<Server>` |
 | `server.local_addr()` | `io::Result<SocketAddr>` |
+| `server.local_client_addr()` | `io::Result<Option<SocketAddr>>`; loopback listener address when `local_listen` is configured |
 | `server.poll_once(timeout: Duration)` | `io::Result<()>`; processes readiness and expiry work |
 | `server.waker()` | `WakeHandle` (`Clone + Send + Sync`); `handle.wake()` interrupts a blocked `poll_once` call immediately |
 | `server.disable_standalone_binding()` | Declines unauthenticated standalone STUN Binding requests with 403 and no mapped address; authenticated allocations and ICE checks are unaffected |
@@ -2104,6 +2107,7 @@ existing standard or private-node profile exactly as before.
 | `--bind` | Yes | The concrete local IPv4 address the listener and allocation ports bind to: not unspecified, loopback, link-local, multicast or broadcast |
 | `--public-ip` | Yes, unless `--map-ports` | The IPv4 address given to guests: public unicast, refusing private, loopback, link-local, carrier-grade NAT, documentation, benchmarking, multicast and reserved space |
 | `--listen-port` | Yes | Local TURN listener port, 1024 to 65535, shared by UDP and TCP |
+| `--local-listen-port` | No | Optional loopback-only UDP and TCP client listener (`127.0.0.1:<port>`), 1024 to 65535. For same-host clients when `--bind` routes through a tunnel such as macOS `utun`. Emits `ready.localUrls` and is never sent to guests. |
 | `--public-udp-port` | Yes, unless `--map-ports` | External UDP port of the listener, 1024 to 65535 |
 | `--public-tcp-port` | Yes, unless `--map-ports` | External TCP port of the listener, 1024 to 65535. It may differ from the UDP port. |
 | `--relay-port-map LOCAL:PUBLIC` | Yes, 1 to 64 times, unless `--map-ports` | UDP allocation port pairs, each 1024 to 65535, every local and every public port used once. No local port may be the listener port and no public port the listener's public UDP port. |
@@ -2350,6 +2354,12 @@ Standard output carries only single-line JSON objects, for the supervisor:
   `endpoint` is the exact `spry:` string the host stores as its pairing
   endpoint and offers in rooms; clients compare these strings whole.
   `pairing` is the pairing id for `/v1/grants` and `/v1/grants/devices`.
+  When `--local-listen-port` is set, `ready` also includes `localUrls`
+  (`["turn:127.0.0.1:<port>?transport=udp","turn:127.0.0.1:<port>?transport=tcp"]`)
+  for the host's own client when `--bind` routes through a tunnel (for example
+  macOS Proton VPN `utun`, where same-host traffic to `--bind` leaves down the
+  tunnel instead of loopback). All authentication and peer rules stay identical,
+  and guest `/v1/credentials` answers never contain `localUrls`.
 - `control` is printed when the number of connected control relays changes
   between none and some. Until the first such line, guests cannot reach the
   node.
@@ -2901,6 +2911,20 @@ succeeded end to end across the internet over UDP and TCP, whereas
 direct-peer-to-relay permissions fail closed on that route. This bounded
 observation does not establish sustained renewal, VPN reconnect, sleep/wake or
 kill-switch behaviour.
+
+In `v0.5.6`, `spry-node supervised --map-ports --gateway 10.2.0.1` on the same
+macOS `utun` setup acquired four Proton NAT-PMP allocation ports plus two
+listener ports, served the encrypted `spry:` control channel, and sustained
+70-second KithMoot WebRTC calls between external guests over UDP and TCP across
+Proton's 60-second lease renewal boundary. On macOS, however, a host route
+sends same-host packets addressed to the tunnel IP (`10.2.0.2`) down `utun`
+rather than through loopback, and Proton does not hairpin outbound tunnel
+packets back to its exit IP. Configuring `--local-listen` / `--local-listen-port`
+opens an optional loopback (`127.0.0.1`) client listener for the host app while
+keeping `allow_loopback_peers` disabled and keeping guest `urls` purely public;
+same-host traffic bridges to external guests via in-process own-allocation
+hairpinning. VPN disconnect/reconnect, sleep/wake and Android checks remain
+separate gates.
 The current public Nostr advert format and private ULA access profile also need
 explicit compatible adapters before describing a dynamic desktop endpoint.
 
@@ -4785,6 +4809,27 @@ Do not silently remove transport support required by existing clients.
 Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/main/CHANGELOG.md)
 
 # Changelog
+
+## 0.5.7 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+- Add an opt-in loopback client listener (`Config.local_listen`, `--local-listen`
+  on `spry-turn serve`, and `--local-listen-port` / `ready.localUrls` on
+  `spry-node supervised`) for same-host clients when `--bind` routes through a
+  VPN tunnel such as macOS `utun`. Guest `/v1/credentials` answers stay
+  strictly public, `allow_loopback_peers` stays disabled, and same-host clients
+  bridge to remote peers via in-process own-allocation hairpinning.
+- Qualify `spry-node supervised --map-ports --gateway 10.2.0.1` over live
+  Proton VPN `utun6` (4 allocation plus 2 listener NAT-PMP ports, encrypted
+  `spry:` control over TLS and SOCKS5, and 76 s lease renewal soak) and
+  cross-network KithMoot WebRTC calls (`m4` outside Proton <-> `m4` and `m4`
+  outside Proton <-> same-host `M1` via `ready.localUrls`, over UDP and TCP
+  plus 70 s sustained renewal survival).
 
 ## 0.5.6 (24 December 2026)
 

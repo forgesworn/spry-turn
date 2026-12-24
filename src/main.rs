@@ -7,6 +7,7 @@ Set SPRY_TURN_SECRET to an operator-generated secret of at least 32 bytes.\n\
 The credential command emits a TURN REST username/password JSON pair.\n\n\
 Options:\n\
   --listen ADDRESS              UDP and TCP listener (127.0.0.1:3478)\n\
+  --local-listen ADDRESS        Optional loopback UDP/TCP listener for same-host clients\n\
   --relay-ip IP                 Local relay bind address (listener IP)\n\
   --relay-ports FIRST:LAST       Inclusive UDP relay range (OS ephemeral by default)\n\
   --relay-port-map LOCAL:PUBLIC  Repeatable UDP port pair, max 1024; excludes range\n\
@@ -91,6 +92,7 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let value = iter.next().ok_or("option requires a value")?;
         match option.as_str() {
             "--listen" => config.listen = value.parse()?,
+            "--local-listen" => config.local_listen = Some(value.parse()?),
             "--relay-ip" => {
                 config.relay_ip = value.parse()?;
                 relay_given = true;

@@ -4640,3 +4640,386 @@ fn own_allocation_hairpin_delivers_in_process_across_udp_and_tcp_with_policy_and
     udp.send(&ch_ab).unwrap();
     drive_until(&mut server, |s| s.stats().dropped_packets == 2);
 }
+
+#[test]
+fn local_listen_rejects_non_loopback_collisions_and_peer_bridge() {
+    let mut non_loopback = Config::local(vec![1; 32]);
+    non_loopback.local_listen = Some("192.0.2.5:3479".parse().unwrap());
+    assert!(Server::bind(non_loopback).is_err());
+
+    let mut clash_listen = Config::local(vec![1; 32]);
+    clash_listen.listen = "127.0.0.1:41234".parse().unwrap();
+    clash_listen.local_listen = Some("127.0.0.1:41234".parse().unwrap());
+    assert!(Server::bind(clash_listen).is_err());
+
+    let mut clash_map = Config::local(vec![1; 32]);
+    clash_map.listen = "127.0.0.1:0".parse().unwrap();
+    clash_map.local_listen = Some("127.0.0.1:41235".parse().unwrap());
+    clash_map.relay_port_mappings = Some(vec![RelayPortMapping {
+        local_port: 41235,
+        advertised_port: 41235,
+    }]);
+    assert!(Server::bind(clash_map).is_err());
+
+    let mut bridge = Config::local(vec![1; 32]);
+    bridge.relay_ip = "127.64.0.1".parse().unwrap();
+    bridge.relay_port_range = Some((40_000, 40_009));
+    bridge.local_peer_bridge = true;
+    bridge.local_listen = Some("127.0.0.1:0".parse().unwrap());
+    assert!(Server::bind(bridge).is_err());
+}
+
+#[test]
+fn local_client_listener_enforces_auth_policy_and_bridges_hairpin_traffic() {
+    let mut socks = Vec::new();
+    let mut local_ports = Vec::new();
+    for _ in 0..3 {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        local_ports.push(s.local_addr().unwrap().port());
+        socks.push(s);
+    }
+    drop(socks);
+
+    let allowed = Arc::new(AtomicBool::new(true));
+    let gate = allowed.clone();
+    let public_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.local_listen = Some("127.0.0.1:0".parse().unwrap());
+    config.advertised_ip = Some(public_ip);
+    config.allow_loopback_peers = false;
+    config.aggregate_bytes_per_second = Some(100_000);
+    config.credential_authorizer = Some(Arc::new(move |name| {
+        !name.ends_with(":local-b") || gate.load(Ordering::Acquire)
+    }));
+    config.relay_port_mappings = Some(vec![
+        RelayPortMapping {
+            local_port: local_ports[0],
+            advertised_port: 52_000,
+        },
+        RelayPortMapping {
+            local_port: local_ports[1],
+            advertised_port: 52_001,
+        },
+        RelayPortMapping {
+            local_port: local_ports[2],
+            advertised_port: 52_002,
+        },
+    ]);
+    let mut server = bind_server(config);
+    let primary_ep = server.local_addr().unwrap();
+    let local_ep = server.local_client_addr().unwrap().unwrap();
+    assert_ne!(primary_ep, local_ep);
+
+    let udp_recv = |server: &mut Server, sock: &std::net::UdpSocket| {
+        drive_until(server, |_| sock.peek(&mut [0u8; 1024]).is_ok());
+        let mut buf = [0u8; 1024];
+        let n = sock.recv(&mut buf).unwrap();
+        buf[..n].to_vec()
+    };
+    let tcp_recv = |server: &mut Server, tcp: &mut std::net::TcpStream| {
+        drive_until(server, |_| tcp.peek(&mut [0u8; 4]).unwrap_or(0) == 4);
+        let mut header = [0u8; 4];
+        tcp.read_exact(&mut header).unwrap();
+        let total = if header[0] >> 6 == 1 {
+            4 + ((u16::from_be_bytes([header[2], header[3]]) as usize + 3) & !3)
+        } else {
+            20 + u16::from_be_bytes([header[2], header[3]]) as usize
+        };
+        let mut buf = vec![0u8; total];
+        buf[..4].copy_from_slice(&header);
+        while let Err(e) = tcp.read_exact(&mut buf[4..]) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            server.poll_once(Duration::from_millis(5)).unwrap();
+        }
+        buf
+    };
+
+    let udp_primary = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_primary.set_nonblocking(true).unwrap();
+    udp_primary.connect(primary_ep).unwrap();
+
+    let udp_local = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_local.set_nonblocking(true).unwrap();
+    udp_local.connect(local_ep).unwrap();
+
+    // Unauthenticated Allocate on local_listen is rejected with 401.
+    let mut unauth = Builder::new(ALLOCATE, 0, [1; 12]);
+    unauth.attr(TRANSPORT, &[17, 0, 0, 0]);
+    udp_local.send(&unauth.finish(None)).unwrap();
+    let raw_challenge = udp_recv(&mut server, &udp_local);
+    let challenge = Message::parse(&raw_challenge).unwrap();
+    assert_eq!((challenge.method, challenge.class), (ALLOCATE, 3));
+    let nonce_local = std::str::from_utf8(challenge.attr(NONCE).unwrap())
+        .unwrap()
+        .to_owned();
+
+    let realm = server.config.realm.clone();
+    let user_a = format!("{}:primary-a", unix_time() + 300);
+    let key_a = auth::key(
+        &user_a,
+        &realm,
+        &auth::credential(&server.config.secret, &user_a),
+    );
+    let nonce_a = server
+        .nonces
+        .issue(unix_time(), udp_primary.local_addr().unwrap().ip(), &realm);
+
+    let user_b = format!("{}:local-b", unix_time() + 300);
+    let key_b = auth::key(
+        &user_b,
+        &realm,
+        &auth::credential(&server.config.secret, &user_b),
+    );
+
+    let signed = |user: &str,
+                  key: &[u8; 16],
+                  method,
+                  tx: [u8; 12],
+                  nonce: &str,
+                  attrs: &[(u16, Vec<u8>)]| {
+        let mut b = Builder::new(method, 0, tx);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (k, v) in attrs {
+            b.attr(*k, v);
+        }
+        b.finish(Some(key))
+    };
+
+    udp_primary
+        .send(&signed(
+            &user_a,
+            &key_a,
+            ALLOCATE,
+            [2; 12],
+            &nonce_a,
+            &[(TRANSPORT, vec![17, 0, 0, 0])],
+        ))
+        .unwrap();
+    let rel_a = Message::parse(&udp_recv(&mut server, &udp_primary))
+        .unwrap()
+        .address(RELAYED)
+        .unwrap();
+
+    udp_local
+        .send(&signed(
+            &user_b,
+            &key_b,
+            ALLOCATE,
+            [3; 12],
+            &nonce_local,
+            &[(TRANSPORT, vec![17, 0, 0, 0])],
+        ))
+        .unwrap();
+    let rel_b = Message::parse(&udp_recv(&mut server, &udp_local))
+        .unwrap()
+        .address(RELAYED)
+        .unwrap();
+    assert_ne!(rel_a, rel_b);
+    assert_eq!(server.last_remote_allocation(), None);
+
+    // Loopback/private peers stay forbidden on local_listen (403).
+    for forbidden_ip in ["127.0.0.1", "10.2.0.1"] {
+        let addr: SocketAddr = format!("{forbidden_ip}:40000").parse().unwrap();
+        let (pb, plen) = address_value(addr, &[4; 12]);
+        udp_local
+            .send(&signed(
+                &user_b,
+                &key_b,
+                PERMISSION,
+                [4; 12],
+                &nonce_local,
+                &[(PEER, pb[..plen].to_vec())],
+            ))
+            .unwrap();
+        let raw_reply = udp_recv(&mut server, &udp_local);
+        let reply = Message::parse(&raw_reply).unwrap();
+        assert_eq!((reply.method, reply.class), (PERMISSION, 3));
+    }
+
+    // Permit each other's public relayed endpoints and deregister relay sockets so
+    // only in-process hairpinning can carry traffic.
+    for client_key in server
+        .allocations
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+    {
+        server
+            .poll
+            .registry()
+            .deregister(&mut server.allocations.get_mut(&client_key).unwrap().socket)
+            .unwrap();
+    }
+
+    let (pa_bytes, pa_len) = address_value(rel_b, &[5; 12]);
+    udp_primary
+        .send(&signed(
+            &user_a,
+            &key_a,
+            PERMISSION,
+            [5; 12],
+            &nonce_a,
+            &[(PEER, pa_bytes[..pa_len].to_vec())],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_primary))
+            .unwrap()
+            .class,
+        2
+    );
+    let (pb_bytes, pb_len) = address_value(rel_a, &[6; 12]);
+    udp_local
+        .send(&signed(
+            &user_b,
+            &key_b,
+            PERMISSION,
+            [6; 12],
+            &nonce_local,
+            &[(PEER, pb_bytes[..pb_len].to_vec())],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_local))
+            .unwrap()
+            .class,
+        2
+    );
+
+    // Bidirectional UDP <-> local UDP Send/Data indications.
+    let mut ind_ab = Builder::new(SEND, 1, [7; 12]);
+    ind_ab.address(PEER, rel_b).attr(DATA, b"primary-to-local");
+    udp_primary.send(&ind_ab.finish(None)).unwrap();
+    let raw_b = udp_recv(&mut server, &udp_local);
+    let got_b = Message::parse(&raw_b).unwrap();
+    assert_eq!((got_b.method, got_b.class), (DATA_METHOD, 1));
+    assert_eq!(got_b.address(PEER), Some(rel_a));
+    assert_eq!(got_b.attr(DATA), Some(b"primary-to-local".as_slice()));
+
+    let mut ind_ba = Builder::new(SEND, 1, [8; 12]);
+    ind_ba.address(PEER, rel_a).attr(DATA, b"local-to-primary");
+    udp_local.send(&ind_ba.finish(None)).unwrap();
+    let raw_a = udp_recv(&mut server, &udp_primary);
+    let got_a = Message::parse(&raw_a).unwrap();
+    assert_eq!((got_a.method, got_a.class), (DATA_METHOD, 1));
+    assert_eq!(got_a.address(PEER), Some(rel_b));
+    assert_eq!(got_a.attr(DATA), Some(b"local-to-primary".as_slice()));
+
+    // Bind channels and verify ChannelData both ways.
+    let (ca, ca_len) = address_value(rel_b, &[9; 12]);
+    udp_primary
+        .send(&signed(
+            &user_a,
+            &key_a,
+            CHANNEL_BIND,
+            [9; 12],
+            &nonce_a,
+            &[
+                (CHANNEL, vec![0x40, 0x00, 0, 0]),
+                (PEER, ca[..ca_len].to_vec()),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_primary))
+            .unwrap()
+            .class,
+        2
+    );
+    let (cb, cb_len) = address_value(rel_a, &[10; 12]);
+    udp_local
+        .send(&signed(
+            &user_b,
+            &key_b,
+            CHANNEL_BIND,
+            [10; 12],
+            &nonce_local,
+            &[
+                (CHANNEL, vec![0x40, 0x01, 0, 0]),
+                (PEER, cb[..cb_len].to_vec()),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_local))
+            .unwrap()
+            .class,
+        2
+    );
+    let mut ch = Vec::new();
+    ch.extend_from_slice(&0x4001u16.to_be_bytes());
+    ch.extend_from_slice(&(10u16).to_be_bytes());
+    ch.extend_from_slice(b"ch-to-prim");
+    udp_local.send(&ch).unwrap();
+    assert_eq!(
+        wire::channel(&udp_recv(&mut server, &udp_primary)),
+        Some((0x4000, b"ch-to-prim".as_slice()))
+    );
+
+    // Also open a TCP allocation on local_listen and exchange with UDP primary.
+    let mut tcp_local =
+        std::net::TcpStream::connect_timeout(&local_ep, Duration::from_secs(2)).unwrap();
+    tcp_local.set_nodelay(true).unwrap();
+    tcp_local.set_nonblocking(true).unwrap();
+    accept_stream(&mut server);
+    let nonce_tcp = server
+        .nonces
+        .issue(unix_time(), tcp_local.local_addr().unwrap().ip(), &realm);
+    tcp_local
+        .write_all(&signed(
+            &user_b,
+            &key_b,
+            ALLOCATE,
+            [11; 12],
+            &nonce_tcp,
+            &[(TRANSPORT, vec![17, 0, 0, 0])],
+        ))
+        .unwrap();
+    let rel_tcp = Message::parse(&tcp_recv(&mut server, &mut tcp_local))
+        .unwrap()
+        .address(RELAYED)
+        .unwrap();
+    assert_ne!(rel_tcp, rel_a);
+    let (pt_bytes, pt_len) = address_value(rel_a, &[12; 12]);
+    tcp_local
+        .write_all(&signed(
+            &user_b,
+            &key_b,
+            PERMISSION,
+            [12; 12],
+            &nonce_tcp,
+            &[(PEER, pt_bytes[..pt_len].to_vec())],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp_local))
+            .unwrap()
+            .class,
+        2
+    );
+    let mut ind_tcp = Builder::new(SEND, 1, [13; 12]);
+    ind_tcp
+        .address(PEER, rel_a)
+        .attr(DATA, b"local-tcp-to-primary");
+    tcp_local.write_all(&ind_tcp.finish(None)).unwrap();
+    let raw_tcp = udp_recv(&mut server, &udp_primary);
+    let got_from_tcp = Message::parse(&raw_tcp).unwrap();
+    assert_eq!(got_from_tcp.address(PEER), Some(rel_tcp));
+    assert_eq!(
+        got_from_tcp.attr(DATA),
+        Some(b"local-tcp-to-primary".as_slice())
+    );
+
+    let metrics = server.relay_metrics();
+    assert_eq!(metrics.forwarded_packets, 8);
+    assert!(metrics.udp_forwarded_bytes > 0);
+    assert_eq!(server.allocation_count(), 3);
+
+    // Revoking local-b removes both local_listen allocations while primary-a stays.
+    allowed.store(false, Ordering::Release);
+    server.revoke_unauthorised(Instant::now());
+    assert_eq!(server.allocation_count(), 1);
+}
