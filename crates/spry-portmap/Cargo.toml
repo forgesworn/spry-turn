@@ -17,7 +17,7 @@ testing = []
 
 [dependencies]
 getrandom = "=0.3.4"
-socket2 = "=0.6.5"
+socket2 = "=0.6.7"
 
 [dev-dependencies]
 spry-portmap = { path = ".", features = ["testing"] }
