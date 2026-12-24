@@ -52,7 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             CertificateDer::pem_file_iter(certificate.ok_or("TLS certificate required")?)?
                 .collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(private_key.ok_or("TLS private key required")?)?;
-        let tls = rustls::ServerConfig::builder()
+        let tls = rustls::ServerConfig::builder_with_provider(spry_turn::tls::provider())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certificates, key)?;
         config.tls = Some((address, Arc::new(tls)));

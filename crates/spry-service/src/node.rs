@@ -574,12 +574,11 @@ pub(crate) fn relay_options(
                 if count == 0 {
                     return Err("No control CA certificate".into());
                 }
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+                let config =
+                    rustls::ClientConfig::builder_with_provider(spry_turn::tls::provider())
+                        .with_safe_default_protocol_versions()?
+                        .with_root_certificates(roots)
+                        .with_no_client_auth();
                 Ok(Arc::new(config))
             },
         )

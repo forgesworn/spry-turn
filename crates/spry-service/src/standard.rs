@@ -285,28 +285,11 @@ impl Settings {
         config.bytes_per_second = self.bytes_per_second;
         config.aggregate_bytes_per_second = self.aggregate_bytes_per_second;
         if self.direct_tls {
-            use rustls::pki_types::{
-                CertificateDer, PrivateKeyDer,
-                pem::{self, PemObject},
-            };
-            use std::{io, sync::Arc};
-            // Keep the operating system's reason when a file cannot be read.
-            let unreadable = |reason: &'static str| {
-                move |error: pem::Error| match error {
-                    pem::Error::Io(error) => error,
-                    _ => io::Error::other(reason),
-                }
-            };
-            let certs = CertificateDer::pem_file_iter(&self.certificate)
-                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                .map_err(unreadable("TLS certificate unavailable"))?;
-            let key = PrivateKeyDer::from_pem_file(&self.key)
-                .map_err(unreadable("TLS key unavailable"))?;
-            let tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .map_err(|_| io::Error::other("TLS configuration unavailable"))?;
-            config.tls = Some(((address, self.tls_port).into(), Arc::new(tls)));
+            // Renewed files are picked up at a later handshake, and a pair
+            // that cannot be used leaves the previous certificate in service.
+            let tls =
+                spry_turn::tls::CertificateFiles::load_renewing(&self.certificate, &self.key)?;
+            config.tls = Some(((address, self.tls_port).into(), tls));
         }
         Ok(config)
     }
