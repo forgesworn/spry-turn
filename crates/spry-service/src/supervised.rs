@@ -82,6 +82,8 @@ const BIND: SetupError =
     SetupError("--bind must be the concrete local IPv4 address of the hosting interface");
 const PUBLIC_IP: SetupError = SetupError("--public-ip must be a public unicast IPv4 address");
 const LISTEN_PORT: SetupError = SetupError("--listen-port must be an integer from 1024 to 65535");
+const LOCAL_LISTEN_PORT: SetupError =
+    SetupError("--local-listen-port must be an integer from 1024 to 65535");
 const PUBLIC_UDP_PORT: SetupError =
     SetupError("--public-udp-port must be an integer from 1024 to 65535");
 const PUBLIC_TCP_PORT: SetupError =
@@ -234,6 +236,7 @@ pub(crate) struct Settings {
     bind: Ipv4Addr,
     public_ip: Ipv4Addr,
     listen_port: u16,
+    local_listen_port: Option<u16>,
     public_udp_port: u16,
     public_tcp_port: u16,
     mappings: Vec<(u16, u16)>,
@@ -337,6 +340,7 @@ impl Settings {
                     | "--bind"
                     | "--public-ip"
                     | "--listen-port"
+                    | "--local-listen-port"
                     | "--public-udp-port"
                     | "--public-tcp-port"
                     | "--relay-port-map"
@@ -517,6 +521,17 @@ impl Settings {
                 None,
             )
         };
+        let local_listen_port = single
+            .get("--local-listen-port")
+            .map(|value| high_port(value).ok_or(LOCAL_LISTEN_PORT))
+            .transpose()?;
+        if bind.is_loopback()
+            && local_listen_port.is_some_and(|port| {
+                port == listen_port || mappings.iter().any(|(local, _)| *local == port)
+            })
+        {
+            return Err(LOCAL_LISTEN_PORT);
+        }
         let allocations = single
             .get("--max-allocations")
             .map_or(Some(HOME_ALLOCATIONS), |value| {
@@ -560,6 +575,7 @@ impl Settings {
             bind,
             public_ip,
             listen_port,
+            local_listen_port,
             public_udp_port,
             public_tcp_port,
             mappings,
@@ -587,6 +603,16 @@ impl Settings {
         ]
     }
 
+    /// Same-host loopback TURN URLs when `--local-listen-port` is configured.
+    /// Never included in guest credential answers.
+    pub(crate) fn local_urls(&self) -> Option<Vec<String>> {
+        let port = self.local_listen_port?;
+        Some(vec![
+            format!("turn:{}:{port}?transport=udp", Ipv4Addr::LOCALHOST),
+            format!("turn:{}:{port}?transport=tcp", Ipv4Addr::LOCALHOST),
+        ])
+    }
+
     /// Take the router's grant as the public address, listener ports and
     /// allocation map. The same rules as the explicit options apply.
     pub(crate) fn apply(&mut self, values: &Values) -> Result<(), SetupError> {
@@ -611,7 +637,12 @@ impl Settings {
                     && locals.insert(*local)
                     && publics.insert(*public)
             });
-        if !valid {
+        if !valid
+            || (self.bind.is_loopback()
+                && self
+                    .local_listen_port
+                    .is_some_and(|port| values.map.iter().any(|(local, _)| *local == port)))
+        {
             return Err(PORT_MAP);
         }
         self.public_ip = values.public_ip;
@@ -652,6 +683,9 @@ impl Settings {
     pub(crate) fn relay_config(&self) -> turn::Config {
         let mut config = turn::Config::local(self.secret.clone());
         config.listen = SocketAddr::from((self.bind, self.listen_port));
+        config.local_listen = self
+            .local_listen_port
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         config.relay_ip = self.bind.into();
         config.advertised_ip = Some(self.public_ip.into());
         config.relay_port_range = None;
@@ -1100,14 +1134,18 @@ pub(crate) async fn run(
         options,
     );
     runtime.control.configure(endpoint);
-    out.line(json!({
+    let mut ready = json!({
         "v":1,
         "event":"ready",
         "endpoint":uri,
         "pairing":pairing,
         "urls":settings.urls(),
         "relayPortMap":settings.mappings,
-    }));
+    });
+    if let Some(local_urls) = settings.local_urls() {
+        ready["localUrls"] = json!(local_urls);
+    }
+    out.line(ready);
     let mut reported = relay.counts();
     out.line(status_line(reported));
     let mut monitor = tokio::time::interval(Duration::from_secs(1));

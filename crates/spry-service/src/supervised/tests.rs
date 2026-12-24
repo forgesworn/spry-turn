@@ -791,6 +791,93 @@ fn a_restarted_relay_binds_the_same_ports_again_and_keeps_its_counts() {
     std::net::UdpSocket::bind(("127.0.0.1", port)).expect("freed on drop");
 }
 
+#[test]
+fn local_listen_port_configures_loopback_urls_without_changing_guest_urls() {
+    let mut list = arguments();
+    list.push(("--local-listen-port", "41050".into()));
+    let settings = parse(&list).unwrap();
+    assert_eq!(
+        settings.urls(),
+        [
+            "turn:100.128.0.7:51000?transport=udp",
+            "turn:100.128.0.7:51001?transport=tcp"
+        ]
+    );
+    assert_eq!(
+        settings.local_urls(),
+        Some(vec![
+            "turn:127.0.0.1:41050?transport=udp".into(),
+            "turn:127.0.0.1:41050?transport=tcp".into(),
+        ])
+    );
+    let relay = settings.relay_config();
+    assert_eq!(relay.local_listen, Some("127.0.0.1:41050".parse().unwrap()));
+    assert!(!relay.allow_loopback_peers);
+
+    // On a non-loopback bind (such as a tunnel IP), local_listen_port may match listen_port.
+    let mut same_port = arguments();
+    same_port.push(("--local-listen-port", "41000".into()));
+    assert!(parse(&same_port).is_ok());
+
+    // On a loopback bind, collisions with listen_port or mapped local ports refuse.
+    let fixture = fixture_environment();
+    let mut loopback = with("--bind", "127.0.0.1");
+    loopback.retain(|(name, _)| *name != "--control-relay");
+    loopback.push(("--control-relay", "ws://127.0.0.1:7777/".into()));
+    let mut loopback_bad = loopback.clone();
+    loopback_bad.push(("--local-listen-port", "41000".into()));
+    assert_eq!(
+        Settings::parse(&flatten(&loopback_bad), &fixture).unwrap_err(),
+        LOCAL_LISTEN_PORT
+    );
+    let mut loopback_map_bad = loopback;
+    loopback_map_bad.push(("--local-listen-port", "41002".into()));
+    assert_eq!(
+        Settings::parse(&flatten(&loopback_map_bad), &fixture).unwrap_err(),
+        LOCAL_LISTEN_PORT
+    );
+    for bad in ["0", "1023", "65536", "abc"] {
+        assert_eq!(
+            parse(&with("--local-listen-port", bad)).unwrap_err(),
+            LOCAL_LISTEN_PORT,
+            "{bad}"
+        );
+    }
+
+    // EmbeddedRelay binds, restarts, and releases the configured local_listen port.
+    let mut ports = Vec::new();
+    let mut bound = Vec::new();
+    for _ in 0..2 {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            ports.push(port);
+        }
+        bound.push(tcp);
+    }
+    drop(bound);
+    if ports.len() == 2 {
+        let mut relay_list = with("--bind", "127.0.0.1");
+        relay_list.retain(|(name, _)| !matches!(*name, "--control-relay" | "--listen-port"));
+        relay_list.push(("--control-relay", "ws://127.0.0.1:7777/".into()));
+        relay_list.push(("--listen-port", ports[0].to_string()));
+        relay_list.push(("--local-listen-port", ports[1].to_string()));
+        let mut cfg = Settings::parse(&flatten(&relay_list), &fixture)
+            .unwrap()
+            .relay_config();
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        let mut relay =
+            EmbeddedRelay::start(cfg.clone(), (0, None), Arc::new(Policy::new(None))).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", ports[1])).is_err());
+        relay.restart(&cfg).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", ports[1])).is_err());
+        drop(relay);
+        std::net::UdpSocket::bind(("127.0.0.1", ports[1])).expect("local_listen freed on drop");
+    }
+}
+
 /// A scratch state directory removed when the test ends.
 struct Scratch(PathBuf);
 impl Scratch {
@@ -814,7 +901,9 @@ const ENDPOINT: &str = "spry://4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac942337
 
 fn handler(scratch: &Scratch) -> (Handler, Settings, String) {
     let state_file = scratch.0.join("state.json");
-    let settings = parse(&with("--state-file", state_file.to_str().unwrap())).unwrap();
+    let mut list = with("--state-file", state_file.to_str().unwrap());
+    list.push(("--local-listen-port", "41051".into()));
+    let settings = parse(&list).unwrap();
     let (mut authority, pairing) = authority(&settings, ENDPOINT, NOW).unwrap();
     authority.config.ready = true;
     let identity = Arc::new(Identity::derive(&settings.secret).unwrap());
@@ -898,6 +987,10 @@ fn only_room_grant_paths_answer_and_grants_are_sealed_from_the_start() {
     let (status, issued) = ask(&handler, &key(3), "/v1/credentials", json!({"grant":token}));
     assert_eq!(status, 200, "{issued}");
     assert_eq!(issued["urls"], json!(settings.urls()));
+    assert!(
+        !issued.to_string().contains("127.0.0.1"),
+        "guest credentials must never include loopback URLs"
+    );
     assert_eq!(card(&issued).event.id, node.event.id, "cards are stable");
     assert!(!issued.to_string().contains("spry.invalid"));
     // An unregistered key stays out; a confirmed member may vouch for it.

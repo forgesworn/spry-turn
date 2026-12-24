@@ -73,6 +73,7 @@ existing standard or private-node profile exactly as before.
 | `--bind` | Yes | The concrete local IPv4 address the listener and allocation ports bind to: not unspecified, loopback, link-local, multicast or broadcast |
 | `--public-ip` | Yes, unless `--map-ports` | The IPv4 address given to guests: public unicast, refusing private, loopback, link-local, carrier-grade NAT, documentation, benchmarking, multicast and reserved space |
 | `--listen-port` | Yes | Local TURN listener port, 1024 to 65535, shared by UDP and TCP |
+| `--local-listen-port` | No | Optional loopback-only UDP and TCP client listener (`127.0.0.1:<port>`), 1024 to 65535. For same-host clients when `--bind` routes through a tunnel such as macOS `utun`. Emits `ready.localUrls` and is never sent to guests. |
 | `--public-udp-port` | Yes, unless `--map-ports` | External UDP port of the listener, 1024 to 65535 |
 | `--public-tcp-port` | Yes, unless `--map-ports` | External TCP port of the listener, 1024 to 65535. It may differ from the UDP port. |
 | `--relay-port-map LOCAL:PUBLIC` | Yes, 1 to 64 times, unless `--map-ports` | UDP allocation port pairs, each 1024 to 65535, every local and every public port used once. No local port may be the listener port and no public port the listener's public UDP port. |
@@ -319,6 +320,12 @@ Standard output carries only single-line JSON objects, for the supervisor:
   `endpoint` is the exact `spry:` string the host stores as its pairing
   endpoint and offers in rooms; clients compare these strings whole.
   `pairing` is the pairing id for `/v1/grants` and `/v1/grants/devices`.
+  When `--local-listen-port` is set, `ready` also includes `localUrls`
+  (`["turn:127.0.0.1:<port>?transport=udp","turn:127.0.0.1:<port>?transport=tcp"]`)
+  for the host's own client when `--bind` routes through a tunnel (for example
+  macOS Proton VPN `utun`, where same-host traffic to `--bind` leaves down the
+  tunnel instead of loopback). All authentication and peer rules stay identical,
+  and guest `/v1/credentials` answers never contain `localUrls`.
 - `control` is printed when the number of connected control relays changes
   between none and some. Until the first such line, guests cannot reach the
   node.

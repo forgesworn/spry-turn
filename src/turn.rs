@@ -23,6 +23,8 @@ const UDP: Token = Token(0);
 const TCP: Token = Token(1);
 const TLS: Token = Token(2);
 const WAKER: Token = Token(5);
+const LOCAL_UDP: Token = Token(9);
+const LOCAL_TCP: Token = Token(13);
 const MAX_PACKET: usize = 65_536;
 const HEADROOM: usize = 64;
 const MAX_QUEUE: usize = 131_072;
@@ -133,6 +135,9 @@ pub struct RelayPortMapping {
 #[derive(Clone)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// Optional loopback-only UDP/TCP listener for same-host clients when
+    /// the primary listener binds a tunnel or translated interface.
+    pub local_listen: Option<SocketAddr>,
     pub relay_ip: IpAddr,
     /// Inclusive UDP peer-relay range. None retains OS-assigned ephemeral ports.
     /// A configured range never falls back to an ephemeral port on exhaustion.
@@ -185,6 +190,7 @@ impl Config {
     pub fn local(secret: Vec<u8>) -> Self {
         Self {
             listen: "127.0.0.1:3478".parse().expect("literal"),
+            local_listen: None,
             relay_ip: "127.0.0.1".parse().expect("literal"),
             relay_port_range: None,
             relay_port_mappings: None,
@@ -210,7 +216,14 @@ impl Config {
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 enum Client {
     Datagram(SocketAddr),
+    LocalDatagram(SocketAddr),
     Stream(Token),
+}
+
+impl Client {
+    fn is_datagram(self) -> bool {
+        matches!(self, Self::Datagram(_) | Self::LocalDatagram(_))
+    }
 }
 
 /// Aggregate relay accounting only. No client address, username or peer is
@@ -917,6 +930,8 @@ pub struct Server {
     events: Events,
     listener: UdpSocket,
     tcp: TcpListener,
+    local_listener: Option<UdpSocket>,
+    local_tcp: Option<TcpListener>,
     #[cfg(feature = "tls")]
     tls_listener: Option<TcpListener>,
     allocations: AllocationStore,
@@ -1096,10 +1111,12 @@ impl Server {
     fn connected_client(&self, client: Client, token: Token) -> Option<UdpSocket> {
         #[cfg(unix)]
         {
-            let Client::Datagram(peer) = client else {
-                return None;
+            let (peer, listener) = match client {
+                Client::Datagram(peer) => (peer, &self.listener),
+                Client::LocalDatagram(peer) => (peer, self.local_listener.as_ref()?),
+                Client::Stream(_) => return None,
             };
-            let address = self.listener.local_addr().ok()?;
+            let address = listener.local_addr().ok()?;
             // A concrete IPv4 bind preserves the exact client-facing 5-tuple.
             // Wildcard and IPv6 listeners retain the standard portable path.
             if !address.is_ipv4() || address.ip().is_unspecified() || !peer.is_ipv4() {
@@ -1134,7 +1151,7 @@ impl Server {
         let Some((client, slot)) = self.relay_slot(token) else {
             return false;
         };
-        let Client::Datagram(peer) = client else {
+        let (Client::Datagram(peer) | Client::LocalDatagram(peer)) = client else {
             return false;
         };
         for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
@@ -1233,6 +1250,28 @@ impl Server {
                 "advertised address must match relay address family",
             ));
         }
+        if let Some(local) = config.local_listen {
+            if !local.ip().is_loopback() || config.local_peer_bridge {
+                return Err(io::Error::other(
+                    "local client listener requires a loopback address and excludes peer bridging",
+                ));
+            }
+            if local.port() != 0 {
+                let listen_clash = config.listen.port() == local.port()
+                    && (config.listen.ip().is_unspecified() || config.listen.ip() == local.ip());
+                let relay_clash = config.relay_ip.is_loopback()
+                    && config.relay_port_mappings.as_ref().is_some_and(|mappings| {
+                        mappings
+                            .iter()
+                            .any(|mapping| mapping.local_port == local.port())
+                    });
+                if listen_clash || relay_clash {
+                    return Err(io::Error::other(
+                        "local client listener port collides with primary listener or relay port map",
+                    ));
+                }
+            }
+        }
         if config.local_peer_bridge
             && (!matches!(config.listen.ip(), IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
                 || !local_bridge_address(config.relay_ip)
@@ -1266,6 +1305,16 @@ impl Server {
             .register(&mut listener, UDP, Interest::READABLE)?;
         poll.registry()
             .register(&mut tcp, TCP, Interest::READABLE)?;
+        let (local_listener, local_tcp) = if let Some(local) = config.local_listen {
+            let (mut local_udp, mut local_tcp) = Self::bind_listeners(local)?;
+            poll.registry()
+                .register(&mut local_udp, LOCAL_UDP, Interest::READABLE)?;
+            poll.registry()
+                .register(&mut local_tcp, LOCAL_TCP, Interest::READABLE)?;
+            (Some(local_udp), Some(local_tcp))
+        } else {
+            (None, None)
+        };
         #[cfg(feature = "tls")]
         let tls_listener = if let Some((address, _)) = &config.tls {
             let mut listener = TcpListener::bind(*address)?;
@@ -1288,6 +1337,8 @@ impl Server {
             events: Events::with_capacity(1024),
             listener,
             tcp,
+            local_listener,
+            local_tcp,
             #[cfg(feature = "tls")]
             tls_listener,
             allocations: AllocationStore::default(),
@@ -1342,6 +1393,13 @@ impl Server {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
+    /// Local loopback listener address, when `Config.local_listen` is set.
+    pub fn local_client_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.local_listener
+            .as_ref()
+            .map(UdpSocket::local_addr)
+            .transpose()
+    }
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -1374,7 +1432,7 @@ impl Server {
         self.stats.forwarded_packets += frames as u64;
         self.stats.forwarded_bytes += bytes as u64;
         let counter = match client {
-            Client::Datagram(_) => &mut self.transport.udp_bytes,
+            Client::Datagram(_) | Client::LocalDatagram(_) => &mut self.transport.udp_bytes,
             Client::Stream(_) => &mut self.transport.stream_bytes,
         };
         *counter = counter.saturating_add(bytes as u64);
@@ -1615,7 +1673,20 @@ impl Server {
             }
             return true;
         }
-        if token == TCP || token == TLS {
+        if token == LOCAL_UDP {
+            for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+                let recv = self.local_listener.as_ref().map(|l| l.recv_from(input));
+                match recv {
+                    Some(Ok((n, peer))) => {
+                        self.receive_at(Client::LocalDatagram(peer), peer, &input[..n], now);
+                    }
+                    Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    _ => return false,
+                }
+            }
+            return true;
+        }
+        if token == TCP || token == TLS || token == LOCAL_TCP {
             return self.accept(token, now);
         }
         if self.is_relay(token) {
@@ -1662,6 +1733,26 @@ impl Server {
         self.send_client_packet_inner_at(client, bytes, relay_payload, false, false, now)
     }
 
+    fn send_datagram_with(
+        client: Client,
+        #[cfg(feature = "connected-udp")] client_socket: Option<&UdpSocket>,
+        listener: &UdpSocket,
+        local_listener: Option<&UdpSocket>,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        #[cfg(feature = "connected-udp")]
+        if let Some(socket) = client_socket {
+            return socket.send(bytes);
+        }
+        match client {
+            Client::Datagram(peer) => listener.send_to(bytes, peer),
+            Client::LocalDatagram(peer) => local_listener
+                .ok_or_else(|| io::Error::other("missing local client listener"))?
+                .send_to(bytes, peer),
+            Client::Stream(_) => Err(io::Error::other("not a datagram client")),
+        }
+    }
+
     fn send_client_packet_inner_at(
         &mut self,
         client: Client,
@@ -1672,19 +1763,20 @@ impl Server {
         now: Instant,
     ) -> bool {
         match client {
-            Client::Datagram(peer) => {
+            Client::Datagram(_) | Client::LocalDatagram(_) => {
                 #[cfg(feature = "connected-udp")]
-                let result = if let Some(socket) = self
+                let client_socket = self
                     .allocations
                     .get(&client)
-                    .and_then(|a| a.client_socket.as_ref())
-                {
-                    socket.send(bytes)
-                } else {
-                    self.listener.send_to(bytes, peer)
-                };
-                #[cfg(not(feature = "connected-udp"))]
-                let result = self.listener.send_to(bytes, peer);
+                    .and_then(|a| a.client_socket.as_ref());
+                let result = Self::send_datagram_with(
+                    client,
+                    #[cfg(feature = "connected-udp")]
+                    client_socket,
+                    &self.listener,
+                    self.local_listener.as_ref(),
+                    bytes,
+                );
                 if result.is_err() {
                     self.stats.dropped_packets += 1;
                     false
@@ -1867,6 +1959,11 @@ impl Server {
         for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let accepted = if listener == TCP {
                 self.tcp.accept()
+            } else if listener == LOCAL_TCP {
+                let Some(local_tcp) = &self.local_tcp else {
+                    return false;
+                };
+                local_tcp.accept()
             } else {
                 #[cfg(feature = "tls")]
                 {
@@ -2156,7 +2253,7 @@ impl Server {
                 conn.allocation = Some(slot);
             }
         }
-        if matches!(client, Client::Datagram(_)) {
+        if client.is_datagram() {
             self.transport.udp_allocations += 1;
         }
     }
@@ -2168,7 +2265,7 @@ impl Server {
             }
         }
         if let Some(mut allocation) = self.allocations.remove(&client) {
-            if matches!(client, Client::Datagram(_)) {
+            if client.is_datagram() {
                 self.transport.udp_allocations -= 1;
             }
             #[cfg(feature = "connected-udp")]
@@ -2209,7 +2306,7 @@ impl Server {
         for client in revoked {
             match client {
                 Client::Stream(token) => self.close(token),
-                Client::Datagram(_) => self.remove_allocation(client),
+                Client::Datagram(_) | Client::LocalDatagram(_) => self.remove_allocation(client),
             }
         }
     }
@@ -2383,7 +2480,7 @@ impl Server {
         }
         let verified = match client {
             Client::Stream(_) => true,
-            Client::Datagram(_) => {
+            Client::Datagram(_) | Client::LocalDatagram(_) => {
                 peer.ip().to_canonical().is_loopback()
                     || m.attr(NONCE).is_some_and(|nonce| {
                         self.nonces
@@ -3474,15 +3571,15 @@ impl Server {
             buf[data_start + data.len()..total_len].fill(0);
         }
         match dst_client {
-            Client::Datagram(client_peer) => {
-                #[cfg(feature = "connected-udp")]
-                let result = if let Some(socket) = dst.client_socket.as_ref() {
-                    socket.send(&buf)
-                } else {
-                    self.listener.send_to(&buf, client_peer)
-                };
-                #[cfg(not(feature = "connected-udp"))]
-                let result = self.listener.send_to(&buf, client_peer);
+            Client::Datagram(_) | Client::LocalDatagram(_) => {
+                let result = Self::send_datagram_with(
+                    dst_client,
+                    #[cfg(feature = "connected-udp")]
+                    dst.client_socket.as_ref(),
+                    &self.listener,
+                    self.local_listener.as_ref(),
+                    &buf,
+                );
                 if result.is_ok() {
                     self.forwarded(dst_client, data.len());
                 } else {
@@ -3569,7 +3666,7 @@ impl Server {
                     > (MAX_QUEUE - STREAM_CONTROL_RESERVE)
                         .saturating_sub(conn.output.len() - conn.written)
             }),
-            Client::Datagram(_) => false,
+            Client::Datagram(_) | Client::LocalDatagram(_) => false,
         };
         if bytes.len() > TCP_RETURN_BATCH_BYTES.saturating_sub(batch.bytes) || needs_queue_retry {
             self.flush_peer_batch(client, batch);
@@ -3596,7 +3693,7 @@ impl Server {
                 let _ = conn;
                 true
             }),
-            Client::Datagram(_) => false,
+            Client::Datagram(_) | Client::LocalDatagram(_) => false,
         };
         TcpReturnBatch::new(enabled)
     }
@@ -3774,16 +3871,16 @@ impl Server {
                 (begin, begin + len)
             };
             match client {
-                Client::Datagram(client_peer) => {
+                Client::Datagram(_) | Client::LocalDatagram(_) => {
                     let frame = &input[packet.0..packet.1];
-                    #[cfg(feature = "connected-udp")]
-                    let result = if let Some(socket) = a.client_socket.as_ref() {
-                        socket.send(frame)
-                    } else {
-                        self.listener.send_to(frame, client_peer)
-                    };
-                    #[cfg(not(feature = "connected-udp"))]
-                    let result = self.listener.send_to(frame, client_peer);
+                    let result = Self::send_datagram_with(
+                        client,
+                        #[cfg(feature = "connected-udp")]
+                        a.client_socket.as_ref(),
+                        &self.listener,
+                        self.local_listener.as_ref(),
+                        frame,
+                    );
                     if result.is_ok() {
                         self.forwarded(client, n);
                     } else {

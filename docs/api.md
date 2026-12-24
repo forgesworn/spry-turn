@@ -30,6 +30,7 @@ Source: [src/turn.rs](../src/turn.rs).
 | Field | Default and purpose |
 |---|---|
 | `listen` | `127.0.0.1:3478`, shared UDP/TCP listening address |
+| `local_listen` | `None`; optional loopback-only UDP/TCP listener (`127.0.0.1:<port>` or `[::1]:<port>`) for same-host clients when `listen` binds a tunnel or translated interface |
 | `relay_ip` | `127.0.0.1`, local bind address of UDP peer sockets |
 | `relay_port_range` | `None` for OS ephemeral ports, or `Some((first, last))` for an inclusive nonzero UDP relay range with no fallback |
 | `relay_port_mappings` | `None`; optional 1–1024 exact `RelayPortMapping` local/public UDP pairs, excluding range mode; see [mapped ports](mapped-ports.md) |
@@ -56,6 +57,7 @@ loopback-only listener; embedding hosts must enforce the same policy.
 |---|---|
 | `Server::bind(config: Config)` | `io::Result<Server>` |
 | `server.local_addr()` | `io::Result<SocketAddr>` |
+| `server.local_client_addr()` | `io::Result<Option<SocketAddr>>`; loopback listener address when `local_listen` is configured |
 | `server.poll_once(timeout: Duration)` | `io::Result<()>`; processes readiness and expiry work |
 | `server.waker()` | `WakeHandle` (`Clone + Send + Sync`); `handle.wake()` interrupts a blocked `poll_once` call immediately |
 | `server.disable_standalone_binding()` | Declines unauthenticated standalone STUN Binding requests with 403 and no mapped address; authenticated allocations and ICE checks are unaffected |
