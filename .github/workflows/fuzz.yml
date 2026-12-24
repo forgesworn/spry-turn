@@ -1,0 +1,53 @@
+name: fuzz
+# A longer campaign than the 30 seconds for each target that CI runs on every
+# change. Each run takes its libFuzzer seed from the run number, so successive
+# runs explore differently and any one of them can be repeated:
+#
+#   python3 tests/fuzz.py --toolchain nightly-2025-12-05 --target <target> \
+#     --seed <run number> --seconds 600 --rss-limit-mb 2048
+#
+# A failing input can crash a relay, and this repository's logs, artefacts and
+# caches are readable by others. So nothing from the fuzzer's own log, corpus
+# or failure artefacts is uploaded, kept or printed: a failure names the
+# target and the seed, and the run above reproduces it on a private machine.
+# The relay and stream targets use real sockets and fresh random values, so
+# their repeat follows the same path closely, not exactly.
+on:
+  schedule:
+    - cron: "43 3 * * 2"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds of fuzzing for each target
+        default: "600"
+permissions:
+  contents: read
+jobs:
+  campaign:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wire, portmap, link, policy, relay, stream, access]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
+        with:
+          toolchain: nightly-2025-12-05
+      - name: Restore cargo-fuzz
+        id: tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-nightly-2025-12-05-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo +nightly-2025-12-05 install cargo-fuzz --version 0.13.2 --locked
+      - name: Fuzz ${{ matrix.target }} with seed ${{ github.run_number }}
+        run: |
+          python3 tests/fuzz.py --toolchain nightly-2025-12-05 --target "${{ matrix.target }}" \
+            --seed "${{ github.run_number }}" --seconds "$SECONDS_PER_TARGET" --rss-limit-mb 2048 \
+            --output ".local/fuzz/receipt-${{ matrix.target }}.json"

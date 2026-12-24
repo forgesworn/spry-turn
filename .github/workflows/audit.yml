@@ -16,16 +16,25 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
+      # Building the tool was most of this job. Keep the built executable and
+      # rebuild it only when the pinned version changes.
+      - id: tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          toolchain: stable
-      - run: cargo install cargo-audit --version 0.22.2 --locked
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.2-${{ runner.os }}-${{ runner.arch }}
+      - name: Build cargo-audit when it is not cached
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install
+          cargo install cargo-audit --version 0.22.2 --locked
       - name: Check the shipped, fuzz and experiment lockfiles
         run: |
           status=0
           for lock in Cargo.lock fuzz/Cargo.lock experiments/linux-batch/Cargo.lock; do
             echo "::group::$lock"
-            cargo audit --deny warnings --file "$lock" || status=1
+            # Run directly: no compiler is needed to read a lockfile.
+            cargo-audit audit --deny warnings --file "$lock" || status=1
             echo "::endgroup::"
           done
           exit "$status"
