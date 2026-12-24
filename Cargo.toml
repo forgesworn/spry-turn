@@ -79,6 +79,8 @@ debug = false
 
 [lints.rust]
 unsafe_code = "forbid"
+# cargo-fuzz sets `fuzzing`; it gates the entry points in src/turn/fuzzing.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [lints.clippy]
 all = "warn"

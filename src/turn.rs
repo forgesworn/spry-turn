@@ -119,10 +119,6 @@ impl PeerReturnDispatch {
     }
 }
 
-fn local_bridge_address(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(v) if v.octets()[0] == 127 && (64..=127).contains(&v.octets()[1]))
-}
-
 /// Maximum explicit local/advertised UDP port pairs accepted by one server.
 pub const MAX_RELAY_PORT_MAPPINGS: usize = 1024;
 
@@ -175,16 +171,17 @@ pub struct Config {
     pub tls: Option<(SocketAddr, Arc<rustls::ServerConfig>)>,
 }
 
-impl Config {
-    fn is_dynamic_peer_policy(&self, ip: IpAddr) -> bool {
-        self.local_peer_bridge
-            || ((self.relay_port_mappings.is_some() || !ip.is_loopback())
-                && (ip == self.relay_ip || Some(ip) == self.advertised_ip))
-    }
-}
-
+#[cfg(fuzzing)]
+mod fuzzing;
+pub mod policy;
 #[cfg(test)]
 mod policy_tests;
+mod slots;
+#[cfg(fuzzing)]
+pub use fuzzing::FuzzAllocation;
+#[cfg(feature = "direct-index")]
+use slots::RelaySlots;
+use slots::{AllocationStore, ConnectionSlots};
 
 impl Config {
     pub fn local(secret: Vec<u8>) -> Self {
@@ -295,319 +292,6 @@ impl TransactionRng {
         [
             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3],
         ]
-    }
-}
-
-/// Generation-tagged slots for internally assigned readiness tokens. Client
-/// addresses still use a keyed map; no untrusted input is used as a slot index.
-#[cfg(feature = "direct-index")]
-#[derive(Default)]
-struct RelaySlots {
-    entries: Vec<(Token, Option<(Client, usize)>)>,
-    free: Vec<usize>,
-}
-
-#[cfg(feature = "direct-index")]
-impl RelaySlots {
-    const BITS: usize = usize::BITS as usize / 2;
-    const MASK: usize = (1usize << Self::BITS) - 1;
-
-    fn reserve(&mut self, client: Client) -> Token {
-        let index = if let Some(index) = self.free.pop() {
-            self.entries[index].0.0 = self.entries[index].0.0.wrapping_add(1usize << Self::BITS);
-            index
-        } else {
-            let index = self.entries.len();
-            self.entries.push((Token((index + 1) << 2), None));
-            index
-        };
-        self.entries[index].1 = Some((client, usize::MAX));
-        self.entries[index].0
-    }
-
-    fn attach(&mut self, token: Token, alloc_slot: usize) {
-        if let Some(index) = Self::index(token) {
-            if let Some(entry) = self.entries.get_mut(index) {
-                if entry.0 == Token(token.0 & !2) {
-                    if let Some((_, slot)) = &mut entry.1 {
-                        *slot = alloc_slot;
-                    }
-                }
-            }
-        }
-    }
-
-    fn index(token: Token) -> Option<usize> {
-        if token.0 & 1 != 0 {
-            return None;
-        }
-        ((token.0 & Self::MASK) >> 2).checked_sub(1)
-    }
-
-    #[cfg(test)]
-    fn get(&self, token: &Token) -> Option<&Client> {
-        let slot = self.entries.get(Self::index(*token)?)?;
-        if slot.0 != Token(token.0 & !2) {
-            return None;
-        }
-        slot.1.as_ref().map(|(client, _)| client)
-    }
-
-    fn get_slot(&self, token: &Token) -> Option<(Client, usize)> {
-        let slot = self.entries.get(Self::index(*token)?)?;
-        if slot.0 != Token(token.0 & !2) {
-            return None;
-        }
-        slot.1
-    }
-
-    fn remove(&mut self, token: &Token) -> Option<Client> {
-        let index = Self::index(*token)?;
-        let slot = self.entries.get_mut(index)?;
-        if slot.0 != Token(token.0 & !2) {
-            return None;
-        }
-        let (client, _) = slot.1.take()?;
-        self.free.push(index);
-        Some(client)
-    }
-}
-
-/// Generation-tagged connection slots whose tokens use low bits `0b11`,
-/// disjoint from listeners, waker, relay tokens (`...00`), and connected UDP
-/// tokens (`...10`).
-#[derive(Default)]
-struct ConnectionSlots {
-    entries: Vec<(Token, Option<Connection>)>,
-    free: Vec<usize>,
-    len: usize,
-}
-
-impl ConnectionSlots {
-    const BITS: usize = usize::BITS as usize / 2;
-    const MASK: usize = (1usize << Self::BITS) - 1;
-
-    fn reserve(&mut self) -> Token {
-        let index = if let Some(index) = self.free.pop() {
-            self.entries[index].0.0 = self.entries[index].0.0.wrapping_add(1usize << Self::BITS);
-            index
-        } else {
-            let index = self.entries.len();
-            self.entries.push((Token(((index + 1) << 2) | 3), None));
-            index
-        };
-        self.entries[index].0
-    }
-
-    fn cancel(&mut self, token: Token) {
-        if let Some(index) = Self::index(token) {
-            if let Some(slot) = self.entries.get_mut(index) {
-                if slot.0 == token && slot.1.is_none() {
-                    self.free.push(index);
-                }
-            }
-        }
-    }
-
-    fn fill(&mut self, token: Token, conn: Connection) {
-        let index = Self::index(token).expect("reserved connection slot");
-        let slot = &mut self.entries[index];
-        debug_assert!(slot.0 == token && slot.1.is_none());
-        slot.1 = Some(conn);
-        self.len += 1;
-    }
-
-    fn index(token: Token) -> Option<usize> {
-        if token.0 & 3 != 3 {
-            return None;
-        }
-        ((token.0 & Self::MASK) >> 2).checked_sub(1)
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn contains_key(&self, token: &Token) -> bool {
-        self.get(token).is_some()
-    }
-
-    fn get(&self, token: &Token) -> Option<&Connection> {
-        let slot = self.entries.get(Self::index(*token)?)?;
-        if slot.0 != *token {
-            return None;
-        }
-        slot.1.as_ref()
-    }
-
-    fn get_mut(&mut self, token: &Token) -> Option<&mut Connection> {
-        let slot = self.entries.get_mut(Self::index(*token)?)?;
-        if slot.0 != *token {
-            return None;
-        }
-        slot.1.as_mut()
-    }
-
-    fn remove(&mut self, token: &Token) -> Option<Connection> {
-        let index = Self::index(*token)?;
-        let slot = self.entries.get_mut(index)?;
-        if slot.0 != *token {
-            return None;
-        }
-        let conn = slot.1.take()?;
-        self.len -= 1;
-        self.free.push(index);
-        Some(conn)
-    }
-
-    #[cfg(test)]
-    fn keys(&self) -> impl Iterator<Item = &Token> {
-        self.entries
-            .iter()
-            .filter_map(|(token, conn)| conn.as_ref().map(|_| token))
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&Token, &Connection)> {
-        self.entries
-            .iter()
-            .filter_map(|(token, conn)| conn.as_ref().map(|conn| (token, conn)))
-    }
-
-    #[cfg(test)]
-    fn values(&self) -> impl Iterator<Item = &Connection> {
-        self.entries.iter().filter_map(|(_, conn)| conn.as_ref())
-    }
-
-    #[cfg(test)]
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut Connection> {
-        self.entries
-            .iter_mut()
-            .filter_map(|(_, conn)| conn.as_mut())
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Index<&Token> for ConnectionSlots {
-    type Output = Connection;
-
-    fn index(&self, token: &Token) -> &Self::Output {
-        self.get(token).expect("connection token present")
-    }
-}
-
-/// Slot-backed allocation table preserving fast client lookup while letting
-/// readiness dispatchers index directly by slot without hashing.
-#[derive(Default)]
-struct AllocationStore {
-    slots: Vec<Option<(Client, Allocation)>>,
-    free: Vec<usize>,
-    by_client: HashMap<Client, usize>,
-    len: usize,
-}
-
-impl AllocationStore {
-    fn insert_with_slot(
-        &mut self,
-        client: Client,
-        allocation: Allocation,
-    ) -> (usize, Option<Allocation>) {
-        if let Some(&slot) = self.by_client.get(&client) {
-            let old = self.slots[slot]
-                .replace((client, allocation))
-                .map(|(_, a)| a);
-            return (slot, old);
-        }
-        let slot = if let Some(slot) = self.free.pop() {
-            self.slots[slot] = Some((client, allocation));
-            slot
-        } else {
-            let slot = self.slots.len();
-            self.slots.push(Some((client, allocation)));
-            slot
-        };
-        self.by_client.insert(client, slot);
-        self.len += 1;
-        (slot, None)
-    }
-
-    #[cfg(test)]
-    fn insert(&mut self, client: Client, allocation: Allocation) -> Option<Allocation> {
-        self.insert_with_slot(client, allocation).1
-    }
-
-    fn remove(&mut self, client: &Client) -> Option<Allocation> {
-        let slot = self.by_client.remove(client)?;
-        let (_, allocation) = self.slots[slot].take()?;
-        self.len -= 1;
-        self.free.push(slot);
-        Some(allocation)
-    }
-
-    fn slot_of(&self, client: &Client) -> Option<usize> {
-        self.by_client.get(client).copied()
-    }
-
-    fn get_slot_for_mut(&mut self, slot: usize, client: Client) -> Option<&mut Allocation> {
-        let entry = self.slots.get_mut(slot)?.as_mut()?;
-        if entry.0 != client {
-            return None;
-        }
-        Some(&mut entry.1)
-    }
-
-    fn get(&self, client: &Client) -> Option<&Allocation> {
-        let slot = *self.by_client.get(client)?;
-        self.slots[slot].as_ref().map(|(_, allocation)| allocation)
-    }
-
-    fn get_mut(&mut self, client: &Client) -> Option<&mut Allocation> {
-        let slot = *self.by_client.get(client)?;
-        self.slots[slot].as_mut().map(|(_, allocation)| allocation)
-    }
-
-    fn contains_key(&self, client: &Client) -> bool {
-        self.by_client.contains_key(client)
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&Client, &Allocation)> {
-        self.slots.iter().filter_map(|entry| {
-            entry
-                .as_ref()
-                .map(|(client, allocation)| (client, allocation))
-        })
-    }
-
-    fn values(&self) -> impl Iterator<Item = &Allocation> {
-        self.slots
-            .iter()
-            .filter_map(|entry| entry.as_ref().map(|(_, allocation)| allocation))
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut Allocation> {
-        self.slots
-            .iter_mut()
-            .filter_map(|entry| entry.as_mut().map(|(_, allocation)| allocation))
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Index<&Client> for AllocationStore {
-    type Output = Allocation;
-
-    fn index(&self, client: &Client) -> &Self::Output {
-        self.get(client).expect("allocation client present")
     }
 }
 
@@ -980,6 +664,8 @@ pub struct Server {
     aggregate: Option<Bucket>,
     /// Unix seconds of the newest allocation made from a non-local address.
     last_remote_allocation: Option<u64>,
+    /// Answers whether an address is this host's own; see `policy`.
+    host_probe: fn(IpAddr) -> bool,
 }
 
 /// Most connections without an allocation that one source may hold: half of
@@ -1274,12 +960,13 @@ impl Server {
         }
         if config.local_peer_bridge
             && (!matches!(config.listen.ip(), IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
-                || !local_bridge_address(config.relay_ip)
+                || !policy::local_bridge_address(config.relay_ip)
                 || config.relay_port_range.is_none()
                 || config.allow_loopback_peers
                 || config.bridge_peer_ips.len() > 8
                 || config.bridge_peer_ips.iter().any(|ip| {
-                    !local_bridge_address(IpAddr::V4(*ip)) || IpAddr::V4(*ip) == config.relay_ip
+                    !policy::local_bridge_address(IpAddr::V4(*ip))
+                        || IpAddr::V4(*ip) == config.relay_ip
                 })
                 || config.advertised_ip.is_some_and(|ip| ip != config.relay_ip))
         {
@@ -1387,6 +1074,7 @@ impl Server {
             transport: TransportCounters::default(),
             aggregate,
             last_remote_allocation: None,
+            host_probe: policy::routes_to_this_host,
         })
     }
 
@@ -1476,7 +1164,8 @@ impl Server {
         if !self.config.local_peer_bridge
             || peers.len() > 8
             || peers.iter().any(|ip| {
-                !local_bridge_address(IpAddr::V4(*ip)) || IpAddr::V4(*ip) == self.config.relay_ip
+                !policy::local_bridge_address(IpAddr::V4(*ip))
+                    || IpAddr::V4(*ip) == self.config.relay_ip
             })
         {
             return Err(io::Error::other("invalid bridge peer aliases"));
@@ -2551,7 +2240,7 @@ impl Server {
             return;
         };
         if channel.dynamic_policy
-            && !Self::allowed_peer(
+            && !policy::allowed_peer(
                 &self.config,
                 &self.relay_ports,
                 &self.advertised_relay_ports,
@@ -2592,7 +2281,8 @@ impl Server {
             );
             return;
         }
-        let target = Self::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
+        let target =
+            policy::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
         if a.socket.send_to(data, target).is_ok() {
             self.forwarded(client, data.len());
         } else {
@@ -2631,7 +2321,7 @@ impl Server {
                 return;
             };
             if channel.dynamic_policy
-                && !Self::allowed_peer(
+                && !policy::allowed_peer(
                     &self.config,
                     &self.relay_ports,
                     &self.advertised_relay_ports,
@@ -2673,7 +2363,7 @@ impl Server {
                 return;
             }
             let target =
-                Self::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
+                policy::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
             if a.socket.send_to(data, target).is_ok() {
                 self.forwarded(client, data.len());
             } else {
@@ -2806,27 +2496,34 @@ impl Server {
             return;
         }
         // Timer sweeps are periodic. An authenticated replacement must not
-        // lose quota or a bounded relay port to a lease that already ended.
-        self.expire_allocations(now);
+        // lose quota or a bounded relay port to a lease that already ended,
+        // so ended leases are dropped before anything is refused. While there
+        // is room that scan is skipped: the sweep removes them within a second.
+        if self.allocations.len() >= self.config.max_allocations
+            || self.allocations.user_count(&username) >= self.config.max_per_user
+        {
+            self.expire_allocations(now);
+        }
         if self.allocations.len() >= self.config.max_allocations {
             self.transport.allocation_quota_refusals =
                 self.transport.allocation_quota_refusals.saturating_add(1);
             self.error_at(client, peer, m, 486, Some(&key), now);
             return;
         }
-        if self
-            .allocations
-            .values()
-            .filter(|a| a.username == username)
-            .count()
-            >= self.config.max_per_user
-        {
+        if self.allocations.user_count(&username) >= self.config.max_per_user {
             self.transport.user_quota_refusals =
                 self.transport.user_quota_refusals.saturating_add(1);
             self.error_at(client, peer, m, 486, Some(&key), now);
             return;
         }
-        let socket = self.bind_relay_socket();
+        let mut socket = self.bind_relay_socket();
+        if socket.is_err() {
+            let live = self.allocations.len();
+            self.expire_allocations(now);
+            if self.allocations.len() < live {
+                socket = self.bind_relay_socket();
+            }
+        }
         let Ok(mut socket) = socket else {
             self.transport.relay_bind_failures =
                 self.transport.relay_bind_failures.saturating_add(1);
@@ -3029,7 +2726,7 @@ impl Server {
     }
 
     fn peer_allowed(&self, address: SocketAddr) -> bool {
-        Self::allowed_peer(
+        policy::allowed_peer(
             &self.config,
             &self.relay_ports,
             &self.advertised_relay_ports,
@@ -3038,7 +2735,7 @@ impl Server {
     }
 
     fn permission_allowed(&self, address: SocketAddr) -> bool {
-        Self::allowed_permission(
+        policy::allowed_permission(
             &self.config,
             &self.relay_ports,
             &self.advertised_relay_ports,
@@ -3046,198 +2743,11 @@ impl Server {
         )
     }
 
-    /// Where to send a packet addressed to `peer`. A router without NAT
-    /// loopback drops what the host sends to its own public address, so a
-    /// packet for another live allocation's advertised address goes straight
-    /// to that allocation's local socket instead. Policy and permissions are
-    /// still checked against the advertised address.
-    fn own_local_target(
-        config: &Config,
-        public_to_local: &HashMap<u16, u16>,
-        peer: SocketAddr,
-    ) -> SocketAddr {
-        match config.advertised_ip {
-            Some(public) if public != config.relay_ip && peer.ip() == public => public_to_local
-                .get(&peer.port())
-                .map_or(peer, |&local| SocketAddr::new(config.relay_ip, local)),
-            _ => peer,
-        }
-    }
-
-    /// How a packet from `source` is shown to the receiving allocation. One
-    /// sent by another live allocation arrives from its local socket; when
-    /// the receiver has a permission for the advertised IP, the packet is
-    /// shown as coming from that allocation's advertised address, which is
-    /// the only one its client ever learnt.
-    fn own_public_source(
-        config: &Config,
-        local_to_public: &HashMap<u16, u16>,
-        permissions: &[Permission],
-        now: Instant,
-        source: SocketAddr,
-    ) -> SocketAddr {
-        match config.advertised_ip {
-            Some(public) if public != config.relay_ip && source.ip() == config.relay_ip => {
-                match local_to_public.get(&source.port()) {
-                    Some(&port)
-                        if permissions
-                            .iter()
-                            .any(|p| p.ip == public && p.expires > now) =>
-                    {
-                        SocketAddr::new(public, port)
-                    }
-                    _ => source,
-                }
-            }
-            _ => source,
-        }
-    }
-
-    fn allowed_external_ip(ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v) => {
-                let [a, b, c, _] = v.octets();
-                !(v.is_private()
-                    || v.is_link_local()
-                    || v.is_broadcast()
-                    || v.is_documentation()
-                    || a == 0
-                    || a >= 224
-                    || (a == 100 && (64..=127).contains(&b))
-                    || (a == 198 && (b == 18 || b == 19))
-                    || (a == 192 && b == 0 && c == 0))
-            }
-            IpAddr::V6(v) => {
-                // Only global unicast, 2000::/3. That alone refuses the
-                // ranges a translator can turn into an IPv4 destination the
-                // rules above would refuse: IPv4-mapped and IPv4-compatible
-                // addresses and NAT64 64:ff9b::/96 and 64:ff9b:1::/48. It
-                // also refuses unique-local, link-local, site-local and the
-                // discard prefix. Inside 2000::/3, refuse the IETF special
-                // block 2001::/23 (Teredo and others), the documentation
-                // ranges 2001:db8::/32 and 3fff::/20, and 6to4 2002::/16,
-                // which embeds IPv4.
-                let [first, second, ..] = v.segments();
-                first & 0xe000 == 0x2000
-                    && !(first == 0x2001 && second < 0x0200)
-                    && !(first == 0x2001 && second == 0x0db8)
-                    && first != 0x2002
-                    && first & 0xfff0 != 0x3ff0
-            }
-        }
-    }
-
-    /// CreatePermission is IP-scoped and ignores port 0 per RFC 5766 §9.1 /
-    /// RFC 8656 §10.2, while still enforcing own-IP and bridge isolation.
-    fn allowed_permission(
-        config: &Config,
-        ports: &HashSet<u16>,
-        advertised_ports: &HashSet<u16>,
-        address: SocketAddr,
-    ) -> bool {
-        let ip = address.ip();
-        let port = address.port();
-        if config.local_peer_bridge {
-            if !local_bridge_address(ip) {
-                return false;
-            }
-            if ip == config.relay_ip {
-                return if port == 0 {
-                    !ports.is_empty()
-                } else {
-                    ports.contains(&port)
-                };
-            }
-            if !matches!(ip, IpAddr::V4(peer) if config.bridge_peer_ips.contains(&peer)) {
-                return false;
-            }
-            return port == 0
-                || config
-                    .relay_port_range
-                    .is_some_and(|(first, last)| (first..=last).contains(&port));
-        }
-        if ip.is_unspecified() || ip.is_multicast() {
-            return false;
-        }
-        if ip.is_loopback() && !config.allow_loopback_peers {
-            return false;
-        }
-        if config.relay_port_mappings.is_some()
-            && (ip == config.relay_ip || Some(ip) == config.advertised_ip)
-        {
-            return if port == 0 {
-                (ip == config.relay_ip && !ports.is_empty())
-                    || (Some(ip) == config.advertised_ip && !advertised_ports.is_empty())
-            } else {
-                (ip == config.relay_ip && ports.contains(&port))
-                    || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
-                        && advertised_ports.contains(&port))
-            };
-        }
-        if ip.is_loopback() {
-            return config.allow_loopback_peers;
-        }
-        if ip == config.relay_ip || Some(ip) == config.advertised_ip {
-            return if port == 0 {
-                (ip == config.relay_ip && !ports.is_empty())
-                    || (Some(ip) == config.advertised_ip && !advertised_ports.is_empty())
-            } else {
-                (ip == config.relay_ip && ports.contains(&port))
-                    || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
-                        && advertised_ports.contains(&port))
-            };
-        }
-        Self::allowed_external_ip(ip)
-    }
-
-    fn allowed_peer(
-        config: &Config,
-        ports: &HashSet<u16>,
-        advertised_ports: &HashSet<u16>,
-        address: SocketAddr,
-    ) -> bool {
-        if address.port() == 0 {
-            return false;
-        }
-        let ip = address.ip();
-        if config.local_peer_bridge {
-            if !local_bridge_address(ip) {
-                return false;
-            }
-            if ip == config.relay_ip {
-                return ports.contains(&address.port());
-            }
-            if !matches!(ip, IpAddr::V4(peer) if config.bridge_peer_ips.contains(&peer)) {
-                return false;
-            }
-            return config
-                .relay_port_range
-                .is_some_and(|(first, last)| (first..=last).contains(&address.port()));
-        }
-        if ip.is_unspecified() || ip.is_multicast() {
-            return false;
-        }
-        if ip.is_loopback() && !config.allow_loopback_peers {
-            return false;
-        }
-        // Mapped mode must not let the local-test loopback opt-in bypass
-        // exact ownership checks on the configured local/public relay IPs.
-        if config.relay_port_mappings.is_some()
-            && (ip == config.relay_ip || Some(ip) == config.advertised_ip)
-        {
-            return (ip == config.relay_ip && ports.contains(&address.port()))
-                || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
-                    && advertised_ports.contains(&address.port()));
-        }
-        if ip.is_loopback() {
-            return config.allow_loopback_peers;
-        }
-        if ip == config.relay_ip || Some(ip) == config.advertised_ip {
-            return (ip == config.relay_ip && ports.contains(&address.port()))
-                || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
-                    && advertised_ports.contains(&address.port()));
-        }
-        Self::allowed_external_ip(ip)
+    /// Whether a permission for `ip` would let this allocation send to the
+    /// relay host itself. Permissions are what every send is checked
+    /// against, so asking here covers Send indications and channel data too.
+    fn reaches_this_host(&self, ip: IpAddr) -> bool {
+        policy::needs_host_check(&self.config, ip) && (self.host_probe)(ip)
     }
 
     fn permission_at(
@@ -3264,6 +2774,13 @@ impl Server {
                 return;
             }
             if !peers.contains(&address.ip()) {
+                // One routing lookup for each new address. A request naming
+                // more addresses than an allocation may hold is refused below
+                // whatever they are, so it gets no further lookups.
+                if peers.len() < MAX_PEERS && self.reaches_this_host(address.ip()) {
+                    self.error_at(client, peer, m, 403, Some(&key), now);
+                    return;
+                }
                 peers.push(address.ip());
             }
         }
@@ -3330,7 +2847,7 @@ impl Server {
             self.error_at(client, peer, m, 443, Some(&key), now);
             return;
         }
-        if !self.peer_allowed(address) {
+        if !self.peer_allowed(address) || self.reaches_this_host(address.ip()) {
             self.error_at(client, peer, m, 403, Some(&key), now);
             return;
         }
@@ -3423,7 +2940,7 @@ impl Server {
             );
             return;
         }
-        let target = Self::own_local_target(&self.config, &self.own_public_to_local, peer);
+        let target = policy::own_local_target(&self.config, &self.own_public_to_local, peer);
         if a.socket.send_to(data, target).is_ok() {
             self.forwarded(client, data.len());
         } else {
@@ -3499,7 +3016,7 @@ impl Server {
             return;
         }
         let peer = if translate_source {
-            Self::own_public_source(
+            policy::own_public_source(
                 &self.config,
                 &self.own_local_to_public,
                 &dst.permissions,
@@ -3510,7 +3027,7 @@ impl Server {
             raw_source
         };
         if (self.config.is_dynamic_peer_policy(peer.ip())
-            && !Self::allowed_peer(
+            && !policy::allowed_peer(
                 &self.config,
                 &self.relay_ports,
                 &self.advertised_relay_ports,
@@ -3806,7 +3323,7 @@ impl Server {
             {
                 return false;
             }
-            let peer = Self::own_public_source(
+            let peer = policy::own_public_source(
                 &self.config,
                 &self.own_local_to_public,
                 &a.permissions,
@@ -3814,7 +3331,7 @@ impl Server {
                 peer,
             );
             if (self.config.is_dynamic_peer_policy(peer.ip())
-                && !Self::allowed_peer(
+                && !policy::allowed_peer(
                     &self.config,
                     &self.relay_ports,
                     &self.advertised_relay_ports,
