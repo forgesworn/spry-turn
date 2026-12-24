@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "spry-turn"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "base64",
  "crc32fast",

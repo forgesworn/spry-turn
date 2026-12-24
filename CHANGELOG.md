@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.7 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+- Add an opt-in loopback client listener (`Config.local_listen`, `--local-listen`
+  on `spry-turn serve`, and `--local-listen-port` / `ready.localUrls` on
+  `spry-node supervised`) for same-host clients when `--bind` routes through a
+  VPN tunnel such as macOS `utun`. Guest `/v1/credentials` answers stay
+  strictly public, `allow_loopback_peers` stays disabled, and same-host clients
+  bridge to remote peers via in-process own-allocation hairpinning.
+- Qualify `spry-node supervised --map-ports --gateway 10.2.0.1` over live
+  Proton VPN `utun6` (4 allocation plus 2 listener NAT-PMP ports, encrypted
+  `spry:` control over TLS and SOCKS5, and 76 s lease renewal soak) and
+  cross-network KithMoot WebRTC calls (`m4` outside Proton <-> `m4` and `m4`
+  outside Proton <-> same-host `M1` via `ready.localUrls`, over UDP and TCP
+  plus 70 s sustained renewal survival).
+
 ## 0.5.6 (24 December 2026)
 
 Public MIT prerelease through the existing native executable, Android library
