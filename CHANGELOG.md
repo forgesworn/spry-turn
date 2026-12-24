@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.6 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`) and
+sustained WAN reconnect, TLS-over-tunnel, sleep/wake and home-router checks
+remain open.
+
+- Deliver own-allocation relay-to-relay traffic directly inside `Server` instead
+  of calling UDP `send_to` on `config.relay_ip`. Point-to-point macOS `utun` VPN
+  interfaces route local-IP packets back down the tunnel rather than loopback;
+  in-process delivery still enforces permissions, dynamic peer policy and both
+  per-allocation and aggregate bandwidth caps.
+- Record bounded Proton VPN NAT-PMP and WAN relay-to-relay verification
+  findings in [Explicit allocation port mappings](docs/mapped-ports.md), and
+  confirm quiet-host Apple M4 Max UDP parity against `0.5.4`.
+
 ## 0.5.5 (23 December 2026)
 
 Public MIT prerelease through the existing native executable, Android library

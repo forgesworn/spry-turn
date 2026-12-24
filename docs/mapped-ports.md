@@ -92,13 +92,28 @@ reconnect, sustained media and performance remain separate acceptance gates.
 
 Many home routers have no NAT loopback: what the host sends to its own public
 address never comes back. Traffic between two allocations on the same relay
-therefore stays on the host. A packet for a live allocation's advertised
-address goes to that allocation's local socket, and the receiver sees it as
-coming from the sender's advertised address when it holds a permission for
-the advertised IP. Policy and permissions are still checked against the
-advertised address, and no other destination is rewritten, so a host's own
-device can use its relay to reach a guest on the same relay without the
-relay ever forwarding to a private address.
+therefore stays on the host: packets addressed to a live allocation's
+advertised or local relay address are delivered directly inside the server
+process instead of calling `send_to` on the local relay IP (since
+point-to-point macOS `utun` VPN interfaces route local-IP packets back down the
+tunnel rather than through loopback). The receiver sees them as coming from the
+sender's advertised address when it holds a permission for the advertised IP.
+Policy, permissions and both per-allocation and aggregate bandwidth budgets are
+still checked, and no other destination is rewritten, so a host's own device can
+use its relay to reach a guest on the same relay without the relay ever
+forwarding to a private address.
+
+A bounded test behind Proton VPN on macOS (`utun`) confirmed that its NAT-PMP
+gateway can grant and renew three distinct translated public ports (one matched
+UDP/TCP listener port plus two UDP allocation ports) and deliver external
+traffic to the listener and allocation ports. That gateway SNATs inbound
+internet packets arriving on the tunnel interface to its own tunnel gateway
+address (`10.2.0.1`), which `spry-turn` rejects with 403 Forbidden as private
+peer space. Relay-to-relay forwarding between allocations on the same relay
+succeeded end to end across the internet over UDP and TCP, whereas
+direct-peer-to-relay permissions fail closed on that route. This bounded
+observation does not establish sustained renewal, VPN reconnect, sleep/wake or
+kill-switch behaviour.
 The current public Nostr advert format and private ULA access profile also need
 explicit compatible adapters before describing a dynamic desktop endpoint.
 

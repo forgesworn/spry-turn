@@ -4378,3 +4378,265 @@ fn aligned_stream_channel_round_trip_keeps_zero_connection_buffer_growth() {
     assert_eq!(conn.output.capacity(), 0);
     assert!(server.is_relay(relay_token));
 }
+
+#[test]
+fn own_allocation_hairpin_delivers_in_process_across_udp_and_tcp_with_policy_and_budgets() {
+    let mut local_ports = Vec::new();
+    while local_ports.len() < 2 {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if !local_ports.contains(&port) {
+            local_ports.push(port);
+        }
+    }
+    let public_ip: IpAddr = "203.0.113.7".parse().unwrap();
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.advertised_ip = Some(public_ip);
+    config.allow_loopback_peers = false;
+    config.aggregate_bytes_per_second = Some(100_000);
+    config.relay_port_mappings = Some(vec![
+        RelayPortMapping {
+            local_port: local_ports[0],
+            advertised_port: 51_000,
+        },
+        RelayPortMapping {
+            local_port: local_ports[1],
+            advertised_port: 51_001,
+        },
+    ]);
+    let mut server = bind_server(config);
+    let endpoint = server.local_addr().unwrap();
+
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    udp.connect(endpoint).unwrap();
+    let mut tcp = std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    accept_stream(&mut server);
+
+    let username = format!("{}:hairpin-fixture", unix_time() + 300);
+    let key = auth::key(
+        &username,
+        &server.config.realm,
+        &auth::credential(&server.config.secret, &username),
+    );
+    let realm = server.config.realm.clone();
+    let nonce_a = server
+        .nonces
+        .issue(unix_time(), udp.local_addr().unwrap().ip(), &realm);
+    let nonce_b = server
+        .nonces
+        .issue(unix_time(), tcp.local_addr().unwrap().ip(), &realm);
+
+    let signed = |method, tx: [u8; 12], nonce: &str, attrs: &[(u16, Vec<u8>)]| {
+        let mut b = Builder::new(method, 0, tx);
+        b.attr(USERNAME, username.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (k, v) in attrs {
+            b.attr(*k, v);
+        }
+        b.finish(Some(&key))
+    };
+
+    let udp_recv = |server: &mut Server| {
+        drive_until(server, |_| udp.peek(&mut [0u8; 1024]).is_ok());
+        let mut buf = [0u8; 1024];
+        let n = udp.recv(&mut buf).unwrap();
+        buf[..n].to_vec()
+    };
+    let tcp_recv = |server: &mut Server, tcp: &mut std::net::TcpStream| {
+        drive_until(server, |_| tcp.peek(&mut [0u8; 4]).unwrap_or(0) == 4);
+        let mut header = [0u8; 4];
+        tcp.read_exact(&mut header).unwrap();
+        let total = if header[0] >> 6 == 1 {
+            4 + ((u16::from_be_bytes([header[2], header[3]]) as usize + 3) & !3)
+        } else {
+            20 + u16::from_be_bytes([header[2], header[3]]) as usize
+        };
+        let mut buf = vec![0u8; total];
+        buf[..4].copy_from_slice(&header);
+        while let Err(e) = tcp.read_exact(&mut buf[4..]) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            server.poll_once(Duration::from_millis(5)).unwrap();
+        }
+        buf
+    };
+
+    udp.send(&signed(
+        ALLOCATE,
+        [1; 12],
+        &nonce_a,
+        &[(TRANSPORT, vec![17, 0, 0, 0])],
+    ))
+    .unwrap();
+    let alloc_a = udp_recv(&mut server);
+    let m_a = Message::parse(&alloc_a).unwrap();
+    assert_eq!((m_a.method, m_a.class), (ALLOCATE, 2));
+    let rel_a = m_a.address(RELAYED).unwrap();
+
+    tcp.write_all(&signed(
+        ALLOCATE,
+        [2; 12],
+        &nonce_b,
+        &[(TRANSPORT, vec![17, 0, 0, 0])],
+    ))
+    .unwrap();
+    let alloc_b = tcp_recv(&mut server, &mut tcp);
+    let m_b = Message::parse(&alloc_b).unwrap();
+    assert_eq!((m_b.method, m_b.class), (ALLOCATE, 2));
+    let rel_b = m_b.address(RELAYED).unwrap();
+    assert_ne!(rel_a, rel_b);
+
+    // Deregister both relay UDP sockets from poll so only in-process hairpinning can deliver.
+    for client_key in server
+        .allocations
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+    {
+        server
+            .poll
+            .registry()
+            .deregister(&mut server.allocations.get_mut(&client_key).unwrap().socket)
+            .unwrap();
+    }
+
+    // Permit public_ip on Client A only; Client B lacks permission so inbound hairpin must drop.
+    let (pa_bytes, pa_len) = address_value(rel_b, &[3; 12]);
+    udp.send(&signed(
+        PERMISSION,
+        [3; 12],
+        &nonce_a,
+        &[(PEER, pa_bytes[..pa_len].to_vec())],
+    ))
+    .unwrap();
+    assert_eq!(Message::parse(&udp_recv(&mut server)).unwrap().class, 2);
+
+    let mut ind = Builder::new(SEND, 1, [4; 12]);
+    ind.address(PEER, rel_b).attr(DATA, b"no-perm");
+    udp.send(&ind.finish(None)).unwrap();
+    drive_until(&mut server, |s| s.stats().dropped_packets == 1);
+    assert_eq!(server.stats().forwarded_packets, 1);
+
+    // Permit public_ip on Client B and verify bidirectional Send/Data indications.
+    let (pb_bytes, pb_len) = address_value(rel_a, &[5; 12]);
+    tcp.write_all(&signed(
+        PERMISSION,
+        [5; 12],
+        &nonce_b,
+        &[(PEER, pb_bytes[..pb_len].to_vec())],
+    ))
+    .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp))
+            .unwrap()
+            .class,
+        2
+    );
+
+    let mut ind_ab = Builder::new(SEND, 1, [6; 12]);
+    ind_ab
+        .address(PEER, rel_b)
+        .attr(DATA, b"hairpin-ind-a-to-b");
+    udp.send(&ind_ab.finish(None)).unwrap();
+    let got_b = tcp_recv(&mut server, &mut tcp);
+    let m_ind_b = Message::parse(&got_b).unwrap();
+    assert_eq!((m_ind_b.method, m_ind_b.class), (DATA_METHOD, 1));
+    assert_eq!(m_ind_b.address(PEER), Some(rel_a));
+    assert_eq!(m_ind_b.attr(DATA), Some(b"hairpin-ind-a-to-b".as_slice()));
+
+    let mut ind_ba = Builder::new(SEND, 1, [7; 12]);
+    ind_ba
+        .address(PEER, rel_a)
+        .attr(DATA, b"hairpin-ind-b-to-a");
+    tcp.write_all(&ind_ba.finish(None)).unwrap();
+    let got_a = udp_recv(&mut server);
+    let m_ind_a = Message::parse(&got_a).unwrap();
+    assert_eq!((m_ind_a.method, m_ind_a.class), (DATA_METHOD, 1));
+    assert_eq!(m_ind_a.address(PEER), Some(rel_b));
+    assert_eq!(m_ind_a.attr(DATA), Some(b"hairpin-ind-b-to-a".as_slice()));
+
+    // Bind channels both ways and exchange ChannelData frames across UDP <-> TCP.
+    let (ca_peer, ca_len) = address_value(rel_b, &[8; 12]);
+    udp.send(&signed(
+        CHANNEL_BIND,
+        [8; 12],
+        &nonce_a,
+        &[
+            (CHANNEL, vec![0x40, 0x00, 0, 0]),
+            (PEER, ca_peer[..ca_len].to_vec()),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(Message::parse(&udp_recv(&mut server)).unwrap().class, 2);
+
+    let (cb_peer, cb_len) = address_value(rel_a, &[9; 12]);
+    tcp.write_all(&signed(
+        CHANNEL_BIND,
+        [9; 12],
+        &nonce_b,
+        &[
+            (CHANNEL, vec![0x40, 0x01, 0, 0]),
+            (PEER, cb_peer[..cb_len].to_vec()),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp))
+            .unwrap()
+            .class,
+        2
+    );
+
+    let mut ch_ab = Vec::new();
+    ch_ab.extend_from_slice(&0x4000u16.to_be_bytes());
+    ch_ab.extend_from_slice(&(17u16).to_be_bytes());
+    ch_ab.extend_from_slice(b"hairpin-ch-a-to-b");
+    udp.send(&ch_ab).unwrap();
+    let r_b = tcp_recv(&mut server, &mut tcp);
+    assert_eq!(
+        wire::channel(&r_b),
+        Some((0x4001, b"hairpin-ch-a-to-b".as_slice()))
+    );
+
+    let mut ch_ba = Vec::new();
+    ch_ba.extend_from_slice(&0x4001u16.to_be_bytes());
+    ch_ba.extend_from_slice(&(17u16).to_be_bytes());
+    ch_ba.extend_from_slice(b"hairpin-ch-b-to-a");
+    ch_ba.resize((ch_ba.len() + 3) & !3, 0);
+    tcp.write_all(&ch_ba).unwrap();
+    let r_a = udp_recv(&mut server);
+    assert_eq!(
+        wire::channel(&r_a),
+        Some((0x4000, b"hairpin-ch-b-to-a".as_slice()))
+    );
+
+    let metrics = server.relay_metrics();
+    assert_eq!(metrics.dropped_packets, 1);
+    assert_eq!(metrics.forwarded_packets, 9);
+    assert!(metrics.udp_forwarded_bytes > 0 && metrics.stream_forwarded_bytes > 0);
+
+    // Deallocate B and confirm subsequent hairpin from A is dropped, never hitting a stale slot.
+    tcp.write_all(&signed(
+        REFRESH,
+        [10; 12],
+        &nonce_b,
+        &[(LIFETIME, vec![0, 0, 0, 0])],
+    ))
+    .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp))
+            .unwrap()
+            .class,
+        2
+    );
+    assert!(!server.own_public_targets.contains_key(&rel_b.port()));
+    udp.send(&ch_ab).unwrap();
+    drive_until(&mut server, |s| s.stats().dropped_packets == 2);
+}
