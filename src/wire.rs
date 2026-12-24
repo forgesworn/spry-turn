@@ -1,5 +1,5 @@
 //! Borrowed STUN/TURN framing. Media payloads are never decoded.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, digest::KeyInit};
 use sha1::Sha1;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -120,7 +120,7 @@ impl<'a> Message<'a> {
         };
         let mut header: [u8; 20] = self.bytes[..20].try_into().expect("parsed header");
         header[2..4].copy_from_slice(&((offset + 4) as u16).to_be_bytes());
-        let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key");
+        let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key");
         mac.update(&header);
         mac.update(&self.bytes[20..offset]);
         mac.verify_slice(&self.bytes[offset + 4..offset + 24])
@@ -238,7 +238,8 @@ impl Builder {
     pub fn finish(mut self, key: Option<&[u8]>) -> Vec<u8> {
         if let Some(key) = key {
             self.length(24);
-            let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key");
+            let mut mac =
+                <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key");
             mac.update(&self.bytes);
             self.attr(INTEGRITY, &mac.finalize().into_bytes());
         }

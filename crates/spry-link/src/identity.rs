@@ -1,5 +1,5 @@
 use crate::{MAX_EVENT, Refused, Result, hex, unhex};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, digest::KeyInit};
 use secp256k1::{
     Keypair, PublicKey, SecretKey, XOnlyPublicKey,
     ecdh::shared_secret_point,
@@ -19,7 +19,8 @@ impl Identity {
         if master.len() < 32 {
             return Err(Refused::Key);
         }
-        let mut mac = Hmac::<Sha256>::new_from_slice(master).map_err(|_| Refused::Key)?;
+        let mut mac =
+            <Hmac<Sha256> as KeyInit>::new_from_slice(master).map_err(|_| Refused::Key)?;
         mac.update(b"spry-link-identity-v1");
         Self::from_secret(&mac.finalize().into_bytes().into())
     }
