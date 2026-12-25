@@ -12,7 +12,7 @@ repository = "https://github.com/forgesworn/spry-turn"
 [dependencies]
 base64 = "=0.23.1"
 chacha20 = "=0.10.2"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 hkdf = "=0.12.4"
 hmac = "=0.12.1"
 secp256k1 = { version = "=0.33.1", default-features = false, features = ["std"] }
