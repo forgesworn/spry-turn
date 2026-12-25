@@ -604,8 +604,14 @@ async fn a_port_in_use_stops_the_node_before_it_writes_state_or_reports_ready() 
     let _starting = STARTING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (listen, first, second) = ports();
-    let occupied = UdpSocket::bind(("127.0.0.1", listen)).unwrap();
+    // Another process can take the port once `ports` releases it: try again.
+    let (listen, first, second, occupied) = (0..8)
+        .find_map(|_| {
+            let (listen, first, second) = ports();
+            let occupied = UdpSocket::bind(("127.0.0.1", listen)).ok()?;
+            Some((listen, first, second, occupied))
+        })
+        .expect("a port to occupy");
     let mut node = spawn(&relay, listen, first, second, &host.public_key());
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {

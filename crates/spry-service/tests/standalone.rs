@@ -48,9 +48,18 @@ fn request(address: SocketAddr, method: &str, path: &str, auth: Option<&str>) ->
 fn standalone_host_uses_owner_signatures_without_an_archipelago_installation() {
     let signing = Keypair::from_secret_key(&SecretKey::from_secret_bytes([1; 32]).unwrap());
     let public = hex(&signing.x_only_public_key().0.to_byte_array());
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
+    // Below the usual ephemeral ranges, so no parallel connection can be given
+    // the port between this release and the service's bind.
+    let address = (0..64)
+        .find_map(|_| {
+            let mut random = [0; 2];
+            getrandom::fill(&mut random).unwrap();
+            let port = 28_000 + u16::from_be_bytes(random) % 4_000;
+            TcpListener::bind(("127.0.0.1", port)).ok()
+        })
+        .expect("a free loopback port")
+        .local_addr()
+        .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_spry-node"))
         .env_clear()
         .envs(crate::platform_environment())

@@ -16,6 +16,24 @@ fn bind_server(config: Config) -> Server {
     Server::bind(config).unwrap()
 }
 
+/// Holds a loopback UDP port that a test's relay will bind once it is dropped.
+/// Ports the kernel picks for a port-0 bind are the wrong choice here: every
+/// parallel test draws from them, so one can be taken in the gap before the
+/// relay binds. These stay below the usual ephemeral ranges, and a counter
+/// keeps two tests in this process from holding the same one.
+fn reserve_relay_port() -> (std::net::UdpSocket, u16) {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..64 {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let offset = std::process::id().wrapping_mul(64).wrapping_add(step) % 4_000;
+        let port = 28_000 + u16::try_from(offset).unwrap();
+        if let Ok(socket) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            return (socket, port);
+        }
+    }
+    panic!("no free loopback port below the ephemeral range");
+}
+
 fn drive_until(server: &mut Server, ready: impl Fn(&Server) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while !ready(server) && Instant::now() < deadline {
@@ -1536,8 +1554,7 @@ fn two_allocations(
 #[test]
 fn new_allocations_reclaim_expired_capacity_before_the_periodic_sweep() {
     for resource in ["node", "user", "port"] {
-        let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = reserved.local_addr().unwrap().port();
+        let (reserved, port) = reserve_relay_port();
         let mut config = Config::local(vec![1; 32]);
         config.listen.set_port(0);
         if resource == "node" {
@@ -1599,8 +1616,7 @@ fn new_allocations_reclaim_expired_capacity_before_the_periodic_sweep() {
 #[test]
 fn authenticated_capacity_refusals_have_distinct_aggregate_counters() {
     for resource in ["node", "user", "port"] {
-        let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = reserved.local_addr().unwrap().port();
+        let (reserved, port) = reserve_relay_port();
         let mut config = Config::local(vec![1; 32]);
         config.listen.set_port(0);
         if resource == "node" {
@@ -1701,7 +1717,12 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
         config.advertised_ip = Some("203.0.113.7".parse().unwrap());
         config.max_allocations = 1;
         config.max_allocation_lifetime = 60;
+        // One port for the first allocation and its replacement, so the
+        // second proves that teardown released it.
+        let (reserved, relay_port) = reserve_relay_port();
+        config.relay_port_range = Some((relay_port, relay_port));
         let mut server = bind_server(config);
+        drop(reserved);
         let endpoint = SocketAddr::new(
             "127.0.0.1".parse().unwrap(),
             server.local_addr().unwrap().port(),
@@ -1770,11 +1791,10 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
         };
         server.receive(identity, address, &request(ALLOCATE, 60));
         answer(&mut server, "initial", ALLOCATE, 2, Some(60), None);
-        // Let the kernel choose the first allocation's port without a
-        // reserve/drop/rebind gap, then require its reuse after teardown.
-        let relay_port = server.allocations[&identity].bound_address.port();
-        server.config.relay_port_range = Some((relay_port, relay_port));
-        server.next_relay_port = relay_port;
+        assert_eq!(
+            server.allocations[&identity].bound_address.port(),
+            relay_port
+        );
         #[cfg(all(feature = "connected-udp", unix))]
         assert_eq!(
             server.allocations[&identity].client_socket.is_some(),
@@ -1802,8 +1822,7 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
 
 #[test]
 fn short_allocation_leases_refresh_and_free_an_orphaned_stream_port() {
-    let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = reserved.local_addr().unwrap().port();
+    let (reserved, port) = reserve_relay_port();
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
     config.relay_port_range = Some((port, port));
@@ -4389,17 +4408,8 @@ fn aligned_stream_channel_round_trip_keeps_zero_connection_buffer_growth() {
 
 #[test]
 fn own_allocation_hairpin_delivers_in_process_across_udp_and_tcp_with_policy_and_budgets() {
-    let mut local_ports = Vec::new();
-    while local_ports.len() < 2 {
-        let port = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if !local_ports.contains(&port) {
-            local_ports.push(port);
-        }
-    }
+    let (reserved, local_ports): (Vec<_>, Vec<_>) = (0..2).map(|_| reserve_relay_port()).unzip();
+    drop(reserved);
     let public_ip: IpAddr = "203.0.113.7".parse().unwrap();
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
@@ -4679,14 +4689,8 @@ fn local_listen_rejects_non_loopback_collisions_and_peer_bridge() {
 
 #[test]
 fn local_client_listener_enforces_auth_policy_and_bridges_hairpin_traffic() {
-    let mut socks = Vec::new();
-    let mut local_ports = Vec::new();
-    for _ in 0..3 {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        local_ports.push(s.local_addr().unwrap().port());
-        socks.push(s);
-    }
-    drop(socks);
+    let (reserved, local_ports): (Vec<_>, Vec<_>) = (0..3).map(|_| reserve_relay_port()).unzip();
+    drop(reserved);
 
     let allowed = Arc::new(AtomicBool::new(true));
     let gate = allowed.clone();
