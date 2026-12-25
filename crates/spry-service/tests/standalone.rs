@@ -113,6 +113,7 @@ fn standalone_host_uses_owner_signatures_without_an_archipelago_installation() {
     assert!(!index.contains("ARCHIPELAGO"));
     let status = request(address, "GET", "/v1/status", None);
     assert!(status.contains("\"ready\":false"));
+    assert!(status.contains("\"liveRevocation\":false"));
     assert!(request(address, "GET", "/nostr-provider.js", None).starts_with("HTTP/1.1 404"));
     assert!(request(address, "POST", "/v1/pairings/list", None).starts_with("HTTP/1.1 401"));
     // Public mode is off unless the operator turns it on.

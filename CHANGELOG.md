@@ -2,14 +2,32 @@
 
 ## Unreleased
 
+- Let a paired app ask the relay owner to confirm access with a short-lived
+  eight-digit code, through `/v1/pairings/check-owner` and `/v1/owner/confirm`.
+  The public status gains `ownerCheck`.
+
+## 0.5.9 (25 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+Upgrading needs no configuration change. The changes are to `spry-node`; the
+`spry-turn` relay is the same as in 0.5.8. Turning on live revocation is a
+separate choice, and needs a restart that interrupts active calls.
+
 - Add `SPRY_LIVE_REVOCATION=true` for a standalone standard relay. Removing a
   grant or a pairing then ends its issued logins and active allocations at once
   instead of within five minutes. It is off by default and refused with public
-  mode, `SPRY_PAIRING_KEY` and the private mesh. See
+  mode, `SPRY_PAIRING_KEY` and the private mesh. The public status gains
+  `liveRevocation`. See
   [standalone](docs/standalone.md#stop-forwarding-when-access-is-removed).
-- Let a paired app ask the relay owner to confirm access with a short-lived
-  eight-digit code, through `/v1/pairings/check-owner` and `/v1/owner/confirm`.
-  The public status gains `ownerCheck` and `liveRevocation`.
+- Keep the pairing service running when it cannot accept a connection, for
+  example because file descriptors have run out. It used to exit.
+- Say why a built-in relay could not start or has stopped, instead of only
+  asking the operator to check the configuration.
 - Stop the relay test suite failing on busy hosts. A test that started a child
   process briefly shared its open sockets with it, so a port another test had
   just closed was still in use. Such tests no longer overlap, there or in the

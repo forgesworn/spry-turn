@@ -525,22 +525,12 @@ impl Authority {
     /// Whether a previously issued credential still has a live room/device
     /// grant. This does not mint or renew access and reveals no identifiers.
     pub fn credential_access(&self, token: &str, key: &str, now: u64) -> bool {
-        self.credential_deadline(token, key, now).is_some()
-    }
-
-    /// Upper bound on the current grant, including a vouched device's own
-    /// expiry. Checking a cached login never renews either lease.
-    pub fn credential_deadline(&self, token: &str, key: &str, now: u64) -> Option<u64> {
-        let grant = self.grants.get(&hash(token))?;
-        if !self.config.ready || !self.pairs.contains_key(&grant.pair) {
-            return None;
-        }
-        let end = if self.enforced(grant) {
-            grant.expires.min(grant.member(key)?.1)
-        } else {
-            grant.expires
-        };
-        (end > now).then_some(end)
+        self.config.ready
+            && self.grants.get(&hash(token)).is_some_and(|grant| {
+                grant.expires > now
+                    && self.pairs.contains_key(&grant.pair)
+                    && (!self.enforced(grant) || grant.admits(key, now))
+            })
     }
 
     /// Whether a grant refuses signing keys it does not list.

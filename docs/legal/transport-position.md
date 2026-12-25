@@ -23,8 +23,9 @@ node, Android libraries and a standalone container image. The release and
 image workflows publish builds without deploying a running relay.
 
 The [node](../standalone.md) stores pairings and room grants for access to
-the operator's relay. In [supervised mode](../supervised-mode.md) and the
-keeper profile, it also holds a bounded in-memory mapping from issued logins
+the operator's relay. In [supervised mode](../supervised-mode.md), the
+keeper profile and a standalone relay with
+[live revocation](../standalone.md#stop-forwarding-when-access-is-removed), it also holds a bounded in-memory mapping from issued logins
 to grants and device keys for expiry and revocation. The packet loop checks
 a username. The host application still controls admission to its conversations.
 The optional extra [status counters](../api.md#private-node-observation)

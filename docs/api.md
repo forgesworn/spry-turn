@@ -1,6 +1,6 @@
 # Rust and WASM API reference
 
-Version 0.5.8. Source is authoritative; there is no published crates.io,
+Version 0.5.9. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -101,9 +101,11 @@ uses half the advertised lifetime below two minutes, giving this profile a
 In the private-node profile, `POST /v1/node/status` requires the existing
 paired authority and signed HTTP proof. It adds `metrics` to the legacy
 status fields. The keeper's unauthenticated `GET /v1/status` omits metrics.
-The ordinary service includes a `paired` boolean for owner-page feedback.
-No participant addresses, usernames, pairing
-identifiers, room identifiers or content appear.
+The ordinary service includes a `paired` boolean for owner-page feedback, and a
+`liveRevocation` boolean that says whether
+[live revocation](standalone.md#stop-forwarding-when-access-is-removed) is on.
+No participant addresses, usernames, pairing identifiers, room identifiers or
+content appear.
 
 `metrics` is `null` until the relay has produced a sample. Version 1 contains
 `v`, a random per-start `epoch`, monotonic `elapsedMillis`, sample
@@ -232,8 +234,8 @@ any `v` other than 1 (400 "Invalid request."). Keys are distinct lowercase
   entry with 403 "Call access has expired.", the same refusal as an expired
   grant, before counting it against the 32 concurrent device slots. A
   confirmed entry's lease renews to 30 days on use once fewer than 29 days
-  remain. Keeper-controlled and supervised relays check issued usernames
-  against live grants. They limit login expiry to the device's authorisation,
+  remain. Keeper-controlled and supervised relays, and standalone relays with
+  live revocation, check issued usernames against live grants. They limit login expiry to the device's authorisation,
   including a non-renewing vouch. Removing a device or its grant invalidates
   its cached logins before the success reply.
 

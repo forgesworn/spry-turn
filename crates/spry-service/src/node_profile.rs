@@ -65,27 +65,16 @@ impl Policy {
         matches!(self.mode, Mode::Standalone)
     }
 
-    pub fn deadline(
-        &self,
-        authority: &Authority,
-        key: &str,
-        body: &Value,
-        now: u64,
-    ) -> Result<u64> {
-        if matches!(self.mode, Mode::Supervised) {
-            // No extra desk deadline. Live issuance still uses a fresh login
-            // so re-registering a device cannot revive its previous logins.
+    pub fn deadline(&self, key: &str, body: &Value, now: u64) -> Result<u64> {
+        if !self.keeper() {
+            // No extra desk deadline: the authority applies the grant's and the
+            // device's own expiry. Live issuance still uses a fresh login so
+            // re-registering a device cannot revive its previous logins.
             return Ok(u64::MAX);
         }
         let token = body["grant"]
             .as_str()
             .ok_or(Refused(403, "Call access has expired."))?;
-        if self.standalone() {
-            // A limited mint gives every login a fresh random username.
-            return authority
-                .credential_deadline(token, key, now)
-                .ok_or(Refused(403, "Call access has expired."));
-        }
         self.view
             .read()
             .map_err(|_| Refused(503, "Unavailable."))?
@@ -467,7 +456,8 @@ impl Relay {
                         }
                         previous = Some(counts);
                     }
-                    if server.poll_once(Duration::from_secs(5)).is_err() {
+                    if let Err(error) = server.poll_once(Duration::from_secs(5)) {
+                        eprintln!("Spry's TURN relay stopped: {error}.");
                         break;
                     }
                     let count = server.allocation_count();
@@ -488,6 +478,7 @@ impl Relay {
                 }
                 if let Ok(mut authority) = state.lock() {
                     authority.config.ready = false;
+                    authority.config.readiness = "Spry stopped. Restart the service.";
                 }
             })
             .inspect_err(|_| {
@@ -591,9 +582,8 @@ mod tests {
     }
 
     #[test]
-    fn standalone_keeps_pairing_and_owner_checks_without_a_desk_or_public_metrics() {
+    fn standalone_live_access_has_no_grant_desk() {
         let (state, id, app) = standalone();
-        assert!(state.supports_owner_check(&state.lock().unwrap()).unwrap());
         assert!(!state.keeper() && state.live_revocation());
         for path in ["/v1/node/lease", "/v1/node/status"] {
             assert!(
@@ -602,6 +592,16 @@ mod tests {
                     .is_err()
             );
         }
+        let (mut state, ..) = fixture();
+        assert!(state.keeper() && !state.live_revocation());
+        state.node_policy = Some(Arc::new(Policy::new(None)));
+        assert!(!state.keeper() && !state.live_revocation());
+    }
+
+    #[test]
+    fn an_owner_check_works_with_live_revocation_on() {
+        let (state, id, app) = standalone();
+        assert!(state.supports_owner_check(&state.lock().unwrap()).unwrap());
         let challenge = "ad".repeat(32);
         let answer = state
             .api(
@@ -988,7 +988,7 @@ mod tests {
         let (state, id, app) = standalone();
         let state = Arc::new(state);
         let policy = state.node_policy.as_ref().unwrap().clone();
-        let (_relay, listen) = start_relay(&state);
+        let (relay, listen) = start_relay(&state);
         let device = key(3);
         let mint = |token: &str, at| {
             state
@@ -1031,6 +1031,35 @@ mod tests {
         );
         assert!(crate::now() >= login["expiresAt"].as_u64().unwrap());
         assert!(policy.authorizer()(kept["username"].as_str().unwrap()));
+
+        // A stopped relay is a fault to report, not access that has ended.
+        let device_grant = offer(&state, &kept_pair, &key(4), 3);
+        drop(relay);
+        let refused = state
+            .api(
+                &device,
+                "/v1/credentials",
+                &json!({"grant":device_grant}),
+                crate::now(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (refused.0, refused.1),
+            (503, "Spry stopped. Restart the service.")
+        );
+    }
+
+    #[test]
+    fn a_standalone_login_that_renews_its_grant_reports_the_renewed_access() {
+        let (state, id, app) = standalone();
+        let token = offer(&state, &id, &app, 1);
+        // One minute left on the grant, which this login renews.
+        let now = crate::now() + 30 * 86_400 - 60;
+        let answer = state
+            .api(&key(3), "/v1/credentials", &json!({"grant":token}), now)
+            .unwrap();
+        assert_eq!(answer["expiresAt"], now + 300);
+        assert_eq!(answer["accessExpiresAt"], now + 30 * 86_400);
     }
 
     #[test]
