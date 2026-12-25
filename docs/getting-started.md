@@ -54,10 +54,10 @@ ARM64 and WASM) releases retain their original archives; those do not contain
 the newer options. Existing archives and tags retain their original bytes.
 A release does not establish production or physical-device acceptance.
 
-Rust 1.85 or newer is declared; Rust 1.94.1 and 1.96 were used for the
-initial verification and native M4 measurements. Current CI checks stable
-Rust on Linux and macOS. Python 3, Node 24, OpenSSL and Chromium are test
-tools, not server runtime dependencies.
+Rust 1.87 or newer is declared; Rust 1.94.1 and 1.96 were used for the
+initial verification and native M4 measurements. Current CI uses the version
+pinned in `rust-toolchain.toml` on Linux and macOS. Python 3, Node 24,
+OpenSSL and Chromium are test tools, not server runtime dependencies.
 
 ## Build and start
 

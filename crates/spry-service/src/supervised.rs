@@ -1202,7 +1202,7 @@ pub(crate) async fn run(
                 // Counts again only when they have moved, and no faster than
                 // every few seconds, so the line is bounded and silent when idle.
                 seconds += 1;
-                if seconds % STATUS_SECONDS == 0 {
+                if seconds.is_multiple_of(STATUS_SECONDS) {
                     let counts = relay.counts();
                     if counts != reported {
                         out.line(status_line(counts));

@@ -5,7 +5,7 @@ library and a portable **WebAssembly packet codec**. UDP and TCP clients,
 optional TLS, coturn-compatible shared-secret credentials, bounded resources
 and no media stack. MIT licensed, copyright 2026 TheCryptoDonkey. The source and GitHub prereleases are public.
 
-**Needs:** Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
+**Needs:** Rust 1.87+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
 [Documentation](docs/README.md) · [Quick start](docs/getting-started.md) ·
 [WebRTC and native integration](docs/integration.md) ·
@@ -87,7 +87,8 @@ qualification. [Compatibility and remaining work](GOALS.md) are explicit.
 
 ## Run locally
 
-Rust 1.85 or later: CI builds on 1.85 and tests on current stable. Build output uses `target/`.
+Rust 1.87 or later: CI builds on 1.87 and tests on the version pinned in
+`rust-toolchain.toml`. Build output uses `target/`.
 
 ```sh
 cargo build --release
