@@ -30,6 +30,10 @@ async function refreshStatus() {
     } else status.textContent = paired ? 'KithMoot is paired.' : state.message;
     endpoint = state.endpoint; audience = state.audience; privateRelay = state.privateRelay === true;
     ready = state.ready === true;
+    const removal = document.querySelector('#removal-effect');
+    if (removal) removal.textContent = state.liveRevocation === true
+      ? 'Removing a pairing stops its active calls and file transfers through this relay. Other pairings keep working.'
+      : 'Removing a pairing stops new call access. Existing access can take up to five minutes to expire.';
     document.querySelector('#pair').disabled = !ready;
     if (ready && location.hash === '#pairing') {
       history.replaceState(null, '', location.pathname);

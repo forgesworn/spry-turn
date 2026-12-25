@@ -33,21 +33,40 @@ impl ServiceState {
         }
     }
     pub(crate) fn node(authority: Authority, pairing: String) -> Self {
-        Self {
-            authority: Mutex::new(authority),
-            private: RwLock::new(None),
-            node_policy: Some(Arc::new(crate::node_profile::Policy::new(Some(pairing)))),
-            proxies: crate::proxy::ProxyPolicy::Loopback,
-        }
+        Self::live(
+            authority,
+            Arc::new(crate::node_profile::Policy::new(Some(pairing))),
+        )
     }
     pub(crate) fn supervised(
         authority: Authority,
         policy: Arc<crate::node_profile::Policy>,
     ) -> Self {
+        Self::live(authority, policy)
+    }
+    /// A standalone relay whose owner and paired apps end access at once.
+    pub(crate) fn standalone(authority: Authority) -> Self {
+        Self::live(
+            authority,
+            Arc::new(crate::node_profile::Policy::for_standalone()),
+        )
+    }
+    fn live(authority: Authority, policy: Arc<crate::node_profile::Policy>) -> Self {
         Self {
             node_policy: Some(policy),
             ..Self::new(authority)
         }
+    }
+    pub(crate) fn keeper(&self) -> bool {
+        self.node_policy
+            .as_ref()
+            .is_some_and(|policy| policy.keeper())
+    }
+    /// Whether the owner of this standalone relay can end issued logins.
+    pub(crate) fn live_revocation(&self) -> bool {
+        self.node_policy
+            .as_ref()
+            .is_some_and(|policy| policy.standalone())
     }
     /// Serve behind the given proxies instead of the loopback default.
     pub(crate) fn behind(mut self, proxies: crate::proxy::ProxyPolicy) -> Self {
@@ -161,12 +180,7 @@ impl ServiceState {
             None
         };
         let mut request_body = body.clone();
-        if self
-            .node_policy
-            .as_ref()
-            .is_some_and(|policy| policy.keeper())
-            && path == "/v1/grants/devices"
-        {
+        if self.keeper() && path == "/v1/grants/devices" {
             if let Some(body) = request_body.as_object_mut() {
                 body.remove("expiration");
             }

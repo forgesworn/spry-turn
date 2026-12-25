@@ -254,12 +254,12 @@ async fn dispatch(
             ),
             "/v1/status" => {
                 let authority = state.lock().map_err(|_| Refused(503, "Unavailable."))?;
-                if let Some(policy) = &state.node_policy {
+                if let Some(policy) = state.node_policy.as_ref().filter(|policy| policy.keeper()) {
                     json_response(200, policy.status(authority.config.ready))
                 } else {
                     json_response(
                         200,
-                        json!({"ready":authority.config.ready,"endpoint":authority.config.endpoint,"audience":authority.config.audience,"paired":authority.has_pairings(),"privateRelay":authority.config.audience.is_some(),"controlReady":state.private()?.is_some_and(|private|private.control_ready()),"message":if authority.config.ready { "Ready to pair with KithMoot." } else { authority.config.readiness }}),
+                        json!({"ready":authority.config.ready,"endpoint":authority.config.endpoint,"audience":authority.config.audience,"paired":authority.has_pairings(),"liveRevocation":state.live_revocation(),"privateRelay":authority.config.audience.is_some(),"controlReady":state.private()?.is_some_and(|private|private.control_ready()),"message":if authority.config.ready { "Ready to pair with KithMoot." } else { authority.config.readiness }}),
                     )
                 }
             }
@@ -560,6 +560,21 @@ const ROOM_SEAL: public::SetupError =
 fn room_seal(value: Option<&str>) -> std::result::Result<Seal, public::SetupError> {
     value.map_or(Ok(Seal::Auto), |value| Seal::parse(value).ok_or(ROOM_SEAL))
 }
+fn live_revocation(
+    value: Option<&str>,
+    standalone: bool,
+) -> std::result::Result<bool, public::SetupError> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") if standalone => Ok(true),
+        Some("true") => Err(public::SetupError(
+            "SPRY_LIVE_REVOCATION needs a standalone standard relay with public mode off",
+        )),
+        _ => Err(public::SetupError(
+            "SPRY_LIVE_REVOCATION must be true or false",
+        )),
+    }
+}
 /// Serve until a shutdown signal, using the host's runtime and environment.
 pub async fn run_with_assets(
     assets: UiAssets,
@@ -671,6 +686,13 @@ pub async fn run_with_assets(
     } else {
         None
     };
+    let live_value = env::var_os("SPRY_LIVE_REVOCATION");
+    let live = live_revocation(
+        live_value
+            .as_deref()
+            .map(|value| value.to_str().unwrap_or("")),
+        pairing_key.is_none() && private_settings.is_none() && !config.public,
+    )?;
     let mut authority = Authority::new(config);
     authority.restore().map_err(|_| "Pairings unavailable")?;
     if private_settings.is_none() && authority.config.transport_endpoint.is_some() {
@@ -688,6 +710,8 @@ pub async fn run_with_assets(
                 .map_err(|_| public::SetupError("SPRY_PAIRING_KEY must be a valid signing key"))?;
             authority.set_vouching(false);
             ServiceState::node(authority, pairing)
+        } else if live {
+            ServiceState::standalone(authority)
         } else {
             ServiceState::new(authority)
         }
@@ -714,7 +738,10 @@ pub async fn run_with_assets(
                 local_test,
                 public,
             )?;
-            let relay = node_profile::Relay::start(config, state.clone(), policy.clone())?;
+            let relay = node_profile::Relay::start(config, state.clone(), policy.clone())
+                .inspect_err(|error| {
+                    eprintln!("Spry could not start its TURN relay: {error}.");
+                })?;
             Some(relay)
         } else {
             None
@@ -789,7 +816,12 @@ pub async fn run_with_assets(
                 } else if relay.as_mut().is_some_and(|child| child.try_wait().ok().flatten().is_some()) {relay=None;if let Ok(mut authority)=state.lock(){authority.config.ready=false;authority.config.readiness="Spry stopped. Restart the service.";}}
             },
             accepted = listener.accept() => {
-                let (stream, address) = accepted?;
+                // A failed accept, such as when descriptors run out, must not
+                // end the service and any relay it holds. Pause, then retry.
+                let Ok((stream, address)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue
+                };
                 // Beyond loopback, only the named proxies are served.
                 if !state.proxies.admits(address.ip()) { drop(stream); continue }
                 let Ok(permit) = permits.clone().try_acquire_owned() else { drop(stream); continue };
@@ -847,6 +879,19 @@ pub fn main_with_assets(assets: UiAssets) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_access_requires_an_explicit_standalone_profile() {
+        for standalone in [false, true] {
+            for value in [None, Some("false")] {
+                assert!(!super::live_revocation(value, standalone).unwrap());
+            }
+            for value in ["", "TRUE", "0", "1", "true "] {
+                assert!(super::live_revocation(Some(value), standalone).is_err());
+            }
+        }
+        assert!(super::live_revocation(Some("true"), true).unwrap());
+        assert!(super::live_revocation(Some("true"), false).is_err());
+    }
     #[test]
     fn private_relay_interfaces_require_explicit_fixture_mode() {
         for ip in ["127.0.0.1", "10.0.2.2", "172.16.0.1", "192.168.64.1"] {
