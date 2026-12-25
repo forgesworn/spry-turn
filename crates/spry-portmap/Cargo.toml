@@ -16,8 +16,8 @@ readme = "README.md"
 testing = []
 
 [dependencies]
-getrandom = "=0.4.3"
-socket2 = "=0.6.5"
+getrandom = "=0.4.4"
+socket2 = "=0.6.7"
 
 [dev-dependencies]
 spry-portmap = { path = ".", features = ["testing"] }

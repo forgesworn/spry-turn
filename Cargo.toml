@@ -31,16 +31,16 @@ connected-udp = ["direct-index", "dep:socket2"]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-mio = { version = "=1.2.4", features = ["net", "os-poll"], optional = true }
+mio = { version = "=1.2.6", features = ["net", "os-poll"], optional = true }
 base64 = { version = "=0.23.1", optional = true }
-crc32fast = { version = "=1.5.0", optional = true }
-getrandom = { version = "=0.4.3", optional = true }
+crc32fast = { version = "=1.5.6", optional = true }
+getrandom = { version = "=0.4.4", optional = true }
 hmac = { version = "=0.12.1", optional = true }
 md-5 = { version = "=0.10.6", optional = true }
 sha1 = { version = "=0.10.6", optional = true }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"], optional = true }
-wasm-bindgen = { version = "=0.2.129", optional = true }
-socket2 = { version = "=0.6.5", features = ["all"], optional = true }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+socket2 = { version = "=0.6.7", features = ["all"], optional = true }
 
 [[bin]]
 name = "spry-turn"
