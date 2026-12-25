@@ -4847,6 +4847,14 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
 
 # Changelog
 
+## Unreleased
+
+- Stop the relay test suite failing on busy hosts. A test that started a child
+  process briefly shared its open sockets with it, so a port another test had
+  just closed was still in use. Such tests no longer overlap, there or in the
+  service suites, and the connection table tests open fewer sockets. The change
+  of test ports in 0.5.8 did not cure this.
+
 ## 0.5.8 (25 December 2026)
 
 Public MIT prerelease through the existing native executable, Android library

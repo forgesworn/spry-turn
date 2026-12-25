@@ -94,8 +94,16 @@ async fn fixture_relay() -> String {
 }
 
 /// Held from reserving ports until the node has bound them or exited, so
-/// parallel tests never pick the same free ports.
+/// parallel tests never pick the same free ports. Every other test that starts
+/// a process holds it while it does: until the new process has loaded, it has
+/// a copy of each open socket, and a port released meanwhile is still in use.
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn starting() -> std::sync::MutexGuard<'static, ()> {
+    STARTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Loopback ports for the listener and two allocation ports, reserved
 /// together and released just before the node binds them.
@@ -818,7 +826,9 @@ fn refused(arguments: &[&str], environment: &[(&str, &str)]) -> String {
     if !arguments.contains(&"--state-file") {
         command.arg("--state-file").arg(&state);
     }
+    let starting = starting();
     let mut child = command.spawn().unwrap();
+    drop(starting);
     let deadline = Instant::now() + Duration::from_secs(5);
     let result = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -906,6 +916,7 @@ fn other_profiles_settings_and_open_modes_refuse_to_start() {
     private_bind[8] = "203.0.113.7";
     assert!(refused(&private_bind, &[]).contains("--public-ip"));
     let refusal = {
+        let _starting = starting();
         let mut command = Command::new(env!("CARGO_BIN_EXE_spry-node"));
         let output = command
             .env_clear()
@@ -1475,6 +1486,7 @@ async fn a_router_that_goes_quiet_for_good_ends_the_node_with_the_cannot_host_co
 
 #[test]
 fn map_ports_refuses_explicit_public_values_and_names_the_setting() {
+    let _starting = starting();
     let output = Command::new(env!("CARGO_BIN_EXE_spry-node"))
         .env_clear()
         .envs(crate::platform_environment())

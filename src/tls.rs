@@ -219,7 +219,8 @@ mod tests {
             let key = self.0.join(format!("{name}.key"));
             let config = self.0.join("openssl.cnf");
             fs::write(&config, "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
-            let status = Command::new("openssl")
+            let mut generating = Command::new("openssl");
+            generating
                 .args([
                     "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config",
                 ])
@@ -242,9 +243,13 @@ mod tests {
                 .arg(&certificate)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
+                .stderr(Stdio::null());
+            let starting = crate::STARTING_CHILD
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut child = generating.spawn().unwrap();
+            drop(starting);
+            let status = child.wait().unwrap();
             assert!(status.success(), "localhost certificate generation failed");
             (certificate, key)
         }
