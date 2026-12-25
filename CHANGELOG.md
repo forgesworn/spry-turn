@@ -47,6 +47,9 @@
 - Group major cargo updates by dependency across the root and fuzz lockfiles.
   Ungrouped, each updated one directory and left `fuzz/Cargo.lock` behind,
   which failed every fuzz job.
+- Name the RustCrypto and serde crates in full in the Dependabot groups. The
+  `chacha20*` wildcard ranked below the group for minor updates, so `chacha20`
+  was proposed apart from the crates it moves with.
 - Dependencies: `base64` 0.23.1, `getrandom` 0.4.3 and `chacha20` 0.10.2, in
   the workspace and fuzz lockfiles together, with `THIRD_PARTY_LICENSES.txt`
   regenerated for them. No source change was needed.

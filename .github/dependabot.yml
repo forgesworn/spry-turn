@@ -33,8 +33,10 @@ updates:
     commit-message:
       prefix: fix(deps)
     groups:
-      # A dependency joins the first group whose patterns match. The RustCrypto
-      # crates share one `digest` version and cannot move one at a time.
+      # The RustCrypto crates share one `digest` version and cannot move one at
+      # a time. Every crate is named in full: Dependabot ranks a wildcard below
+      # the `cargo-minor` group, which has no patterns, so `chacha20*` left
+      # `chacha20` out of this group.
       rustcrypto:
         patterns:
           - "sha1"
@@ -43,7 +45,7 @@ updates:
           - "hkdf"
           - "hmac"
           - "digest"
-          - "chacha20*"
+          - "chacha20"
           - "cipher"
           - "crypto-common"
           - "block-buffer"
@@ -52,7 +54,8 @@ updates:
       serde:
         patterns:
           - "serde"
-          - "serde_*"
+          - "serde_core"
+          - "serde_derive"
         update-types: ["patch", "minor", "major"]
       cargo-minor:
         update-types: ["patch", "minor"]
@@ -60,6 +63,9 @@ updates:
       # directory at a time, which left `fuzz/Cargo.lock` stale and failed the
       # fuzz jobs of bumps that were otherwise green. This keeps one pull
       # request for each crate and has it update every lockfile above.
+      # While a `cargo-minor` pull request is open Dependabot counts every
+      # crate as handled and proposes no major bump: merge or close that one
+      # first.
       cargo-major:
         group-by: dependency-name
         update-types: ["major"]
