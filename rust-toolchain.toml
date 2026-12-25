@@ -3,6 +3,6 @@
 # image builds with the digest-pinned compiler in the Dockerfile and does not
 # copy this file, so the two are bumped by their own reviewed changes.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
