@@ -48,7 +48,13 @@ coarse RSS samples do not prove absence of leaks or WAN acceptance.
 Python orchestrates independent test sockets and browser fixtures; the
 shipping server, library and socket load generator are Rust.
 
-For coverage-guided ASan parser/auth fuzzing:
+`rust-toolchain.toml` pins the compiler that CI and the released executables
+use; rustup installs it on first use. Dependabot proposes its updates. The
+minimum supported version is 1.87 and has its own CI job. The container
+image is built with the compiler image named in `Dockerfile`, pinned there by
+digest.
+
+For coverage-guided ASan fuzzing:
 
 ```sh
 rustup toolchain install nightly-2025-12-05 --profile minimal
@@ -57,17 +63,21 @@ python3 tests/fuzz.py --toolchain nightly-2025-12-05 --seconds 300 \
   --output .local/fuzz/receipt.json
 ```
 
-The isolated [fuzz target](fuzz/README.md) has no effect on shipping
+The isolated [fuzz crate](fuzz/README.md) has no effect on shipping
 dependencies and reuses the checkout's `target/`. Its corpus and logs stay
-under ignored `.local/fuzz/`. Pass `--target portmap` or `--target link` for
-the gateway-reply and Nostr-event parsers. CI runs a bounded 30-second
-campaign for each target; longer manual runs are separate evidence. Test the actual KithMoot application with
+under ignored `.local/fuzz/`. `--target` chooses one of seven targets:
+`wire` (the default), `portmap`, `link`, `policy`, `relay`, `stream` and
+`access`. CI runs a bounded 30-second campaign for each on every change, and
+the `fuzz` workflow runs each for ten minutes weekly with a new seed; longer
+manual runs are separate evidence. A fuzzer's log can quote an input that
+crashes a relay, so CI prints none of it: repeat a failing run locally with
+the same `--seed`. Test the actual KithMoot application with
 the [operator acceptance runner](docs/kithmoot-acceptance.md).
 
 For WASM build and actual execution, use [the API commands](docs/api.md#wasm-build).
 Run an appropriate credential/source scan before pushing; never suppress a
 finding without inspecting and resolving its cause. Current CI runs native
-checks and interop on Linux/macOS, the Rust suite on Windows, a Rust 1.85
+checks and interop on Linux/macOS, the Rust suite on Windows, a Rust 1.87
 build and the WASM codec build on Linux.
 
 Dependencies are pinned exactly, so the `audit` workflow checks all three

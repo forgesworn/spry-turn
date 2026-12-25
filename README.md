@@ -5,7 +5,7 @@ library and a portable **WebAssembly packet codec**. UDP and TCP clients,
 optional TLS, coturn-compatible shared-secret credentials, bounded resources
 and no media stack. MIT licensed, copyright 2026 TheCryptoDonkey. The source and GitHub prereleases are public.
 
-**Needs:** Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
+**Needs:** Rust 1.87+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
 [Documentation](docs/README.md) · [Quick start](docs/getting-started.md) ·
 [WebRTC and native integration](docs/integration.md) ·
@@ -21,6 +21,10 @@ TLS enabled in the Rust build. Linux VM results differ, including UDP
 regressions. Process RSS excludes kernel socket memory.
 See [current measurements and limitations](docs/qualification-0.2.1.md)
 and the [historical UDP comparison](docs/benchmarks.md).
+
+The [portable relay comparison](docs/portable-performance.md) measures
+live access checks, stream memory and packet timing against 0.5.3. It
+includes the slower results and controls for variation on a busy host.
 
 The first target is a server running independently on a normal computer.
 Later, an Archy owner can install it and configure KithMoot to use their
@@ -83,7 +87,8 @@ qualification. [Compatibility and remaining work](GOALS.md) are explicit.
 
 ## Run locally
 
-Rust 1.85 or later: CI builds on 1.85 and tests on current stable. Build output uses `target/`.
+Rust 1.87 or later: CI builds on 1.87 and tests on the version pinned in
+`rust-toolchain.toml`. Build output uses `target/`.
 
 ```sh
 cargo build --release
@@ -135,7 +140,11 @@ cargo build --release --features tls
 
 Use a certificate trusted by the intended clients. Local tests generate
 temporary certificates and test trust separately from public deployment.
-The process has no certificate renewal or TLS file watcher yet.
+The relay reads both files again when they change and serves the new
+certificate to connections that start after that, within a few seconds and
+without a restart. Files that do not load or match are refused and the
+previous certificate stays in use. Issuing and renewing it remains the
+operator's job.
 
 ## Embed
 

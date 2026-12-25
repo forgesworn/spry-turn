@@ -11,6 +11,7 @@ use mio::{
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashSet,
     io::{self, Read, Write},
@@ -21,6 +22,9 @@ use std::{
 const UDP: Token = Token(0);
 const TCP: Token = Token(1);
 const TLS: Token = Token(2);
+const WAKER: Token = Token(5);
+const LOCAL_UDP: Token = Token(9);
+const LOCAL_TCP: Token = Token(13);
 const MAX_PACKET: usize = 65_536;
 const HEADROOM: usize = 64;
 const MAX_QUEUE: usize = 131_072;
@@ -32,6 +36,8 @@ pub type CredentialAuthorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 // Control traffic retains the full queue cap and its existing close policy.
 const STREAM_CONTROL_RESERVE: usize = 1024;
 const MAX_PEERS: usize = 32;
+// Charge attempts, including rejected packets and interrupted system calls.
+const SOCKET_ATTEMPTS_PER_TURN: usize = 32;
 const STREAM_READS_PER_TURN: usize = 16;
 const STREAM_BYTES_PER_TURN: usize = MAX_QUEUE;
 const STREAM_FRAMES_PER_TURN: usize = 64;
@@ -56,11 +62,19 @@ const VERIFIED_SOURCE_PER_SECOND: u64 = 20;
 const VERIFIED_SOURCE_BURST: u64 = 40;
 /// Other UDP requests, which carry no nonce for the sender's address, share a
 /// second budget. Each address (IPv6: each /64) is held to a small allowance
-/// within it, whatever the budget holds.
+/// within it, whatever the budget holds. A browser starts every new TURN port
+/// without a nonce (one port per peer connection, per network and per ICE
+/// restart) and also sends STUN Binding requests, which never carry one, from
+/// the same ports. In a KithMoot test each port sent about three of each, so
+/// renewals arrive in bursts from one address, and devices behind one address
+/// share the allowance. 20 a second (the verified
+/// per-source rate) with a burst of 100 admits such a burst. It also bounds
+/// what one address can have reflected at a spoofed victim: 20 challenges a
+/// second, burst 100, each 88 bytes plus the realm (100 with the default).
 const UNVERIFIED_REQUESTS_PER_SECOND: u64 = 2000;
 const UNVERIFIED_REQUEST_BURST: u64 = 2000;
-const UNVERIFIED_SOURCE_PER_SECOND: u64 = 5;
-const UNVERIFIED_SOURCE_BURST: u64 = 20;
+const UNVERIFIED_SOURCE_PER_SECOND: u64 = 20;
+const UNVERIFIED_SOURCE_BURST: u64 = 100;
 /// Slots in each per-source table. Sources whose hashes collide share one
 /// allowance; the tables are allocated once and never grow.
 const SOURCE_SLOTS: usize = 4096;
@@ -105,10 +119,6 @@ impl PeerReturnDispatch {
     }
 }
 
-fn local_bridge_address(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(v) if v.octets()[0] == 127 && (64..=127).contains(&v.octets()[1]))
-}
-
 /// Maximum explicit local/advertised UDP port pairs accepted by one server.
 pub const MAX_RELAY_PORT_MAPPINGS: usize = 1024;
 
@@ -121,6 +131,9 @@ pub struct RelayPortMapping {
 #[derive(Clone)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// Optional loopback-only UDP/TCP listener for same-host clients when
+    /// the primary listener binds a tunnel or translated interface.
+    pub local_listen: Option<SocketAddr>,
     pub relay_ip: IpAddr,
     /// Inclusive UDP peer-relay range. None retains OS-assigned ephemeral ports.
     /// A configured range never falls back to an ephemeral port on exhaustion.
@@ -158,13 +171,23 @@ pub struct Config {
     pub tls: Option<(SocketAddr, Arc<rustls::ServerConfig>)>,
 }
 
+#[cfg(fuzzing)]
+mod fuzzing;
+pub mod policy;
 #[cfg(test)]
 mod policy_tests;
+mod slots;
+#[cfg(fuzzing)]
+pub use fuzzing::FuzzAllocation;
+#[cfg(feature = "direct-index")]
+use slots::RelaySlots;
+use slots::{AllocationStore, ConnectionSlots};
 
 impl Config {
     pub fn local(secret: Vec<u8>) -> Self {
         Self {
             listen: "127.0.0.1:3478".parse().expect("literal"),
+            local_listen: None,
             relay_ip: "127.0.0.1".parse().expect("literal"),
             relay_port_range: None,
             relay_port_mappings: None,
@@ -190,7 +213,14 @@ impl Config {
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 enum Client {
     Datagram(SocketAddr),
+    LocalDatagram(SocketAddr),
     Stream(Token),
+}
+
+impl Client {
+    fn is_datagram(self) -> bool {
+        matches!(self, Self::Datagram(_) | Self::LocalDatagram(_))
+    }
 }
 
 /// Aggregate relay accounting only. No client address, username or peer is
@@ -222,6 +252,7 @@ pub struct RelayMetrics {
 struct TransportCounters {
     #[cfg(feature = "fixture-counts")]
     requests: [u64; 4],
+    udp_allocations: usize,
     udp_bytes: u64,
     stream_bytes: u64,
     stream_errors: u64,
@@ -233,57 +264,36 @@ struct TransportCounters {
     verified_request_refusals: u64,
 }
 
-/// Generation-tagged slots for internally assigned readiness tokens. Client
-/// addresses still use a keyed map; no untrusted input is used as a slot index.
-#[cfg(feature = "direct-index")]
-#[derive(Default)]
-struct RelaySlots {
-    entries: Vec<(Token, Option<Client>)>,
-    free: Vec<usize>,
+/// Non-cryptographic SplitMix64 PRNG seeded once from OS randomness for
+/// Data-indication STUN transaction IDs (RFCS 5766/8656 require uniqueness,
+/// not secrecy, on peer-to-client indications).
+struct TransactionRng {
+    state: u64,
 }
 
-#[cfg(feature = "direct-index")]
-impl RelaySlots {
-    const BITS: usize = usize::BITS as usize / 2;
-    const MASK: usize = (1usize << Self::BITS) - 1;
-
-    fn reserve(&mut self, client: Client) -> Token {
-        let index = if let Some(index) = self.free.pop() {
-            self.entries[index].0.0 = self.entries[index].0.0.wrapping_add(1usize << Self::BITS);
-            index
-        } else {
-            let index = self.entries.len();
-            self.entries.push((Token((index + 1) << 2), None));
-            index
-        };
-        self.entries[index].1 = Some(client);
-        self.entries[index].0
+impl TransactionRng {
+    fn new() -> io::Result<Self> {
+        let mut seed = [0u8; 8];
+        getrandom::fill(&mut seed).map_err(|_| io::Error::other("OS randomness unavailable"))?;
+        Ok(Self {
+            state: u64::from_le_bytes(seed),
+        })
     }
 
-    fn index(token: Token) -> Option<usize> {
-        if token.0 & 1 != 0 {
-            return None;
-        }
-        ((token.0 & Self::MASK) >> 2).checked_sub(1)
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
     }
 
-    fn get(&self, token: &Token) -> Option<&Client> {
-        let slot = self.entries.get(Self::index(*token)?)?;
-        if slot.0 != Token(token.0 & !2) {
-            return None;
-        }
-        slot.1.as_ref()
-    }
-
-    fn remove(&mut self, token: &Token) -> Option<Client> {
-        let index = Self::index(*token)?;
-        let slot = self.entries.get_mut(index)?;
-        if slot.0 != Token(token.0 & !2) {
-            return None;
-        }
-        let client = slot.1.take()?;
-        self.free.push(index);
-        Some(client)
+    fn transaction(&mut self) -> [u8; 12] {
+        let a = self.next_u64().to_le_bytes();
+        let b = (self.next_u64() as u32).to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3],
+        ]
     }
 }
 
@@ -295,6 +305,7 @@ struct Channel {
     number: u16,
     peer: SocketAddr,
     expires: Instant,
+    dynamic_policy: bool,
 }
 struct Allocation {
     socket: UdpSocket,
@@ -315,6 +326,13 @@ struct Allocation {
 
 enum StreamRead {
     Data,
+    Pending,
+    Closed,
+    Yielded,
+}
+
+enum ScratchRead {
+    Data(usize),
     Pending,
     Closed,
     Yielded,
@@ -347,6 +365,7 @@ impl StreamBudget {
 struct Connection {
     socket: TcpStream,
     peer: SocketAddr,
+    allocation: Option<usize>,
     input: Vec<u8>,
     input_offset: usize,
     output: Vec<u8>,
@@ -356,7 +375,8 @@ struct Connection {
     last_active: Instant,
     created: Instant,
     #[cfg(feature = "tls")]
-    tls: Option<rustls::ServerConnection>,
+    // Plain TCP entries and empty map slots only need the pointer.
+    tls: Option<Box<rustls::ServerConnection>>,
 }
 
 impl Connection {
@@ -380,7 +400,12 @@ impl Connection {
         Ok(())
     }
 
+    #[cfg(test)]
     fn queue(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.queue_at(bytes, Instant::now())
+    }
+
+    fn queue_at(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
         if self.output.len() - self.written + bytes.len() > MAX_QUEUE {
             return Err(io::Error::other("stream output limit"));
         }
@@ -388,28 +413,42 @@ impl Connection {
             self.output.drain(..self.written);
             self.written = 0;
         }
+        // When there is no older plaintext, let rustls accept this frame
+        // directly. Keep any unaccepted suffix for the normal flush path.
+        #[cfg(feature = "tls")]
+        let bytes = if let Some(tls) = self.tls.as_mut().filter(|_| self.output.is_empty()) {
+            match tls.writer().write(bytes) {
+                Ok(n) => &bytes[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    bytes
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            bytes
+        };
         self.output.extend_from_slice(bytes);
-        self.last_active = Instant::now();
+        self.last_active = now;
         Ok(())
     }
 
-    fn read(&mut self, scratch: &mut [u8], budget: &mut StreamBudget) -> io::Result<StreamRead> {
-        // Leave the consumed prefix in place on a frame-budget yield; compact
-        // only when another read needs space, avoiding a copy per frame.
-        if self.input_offset == self.input.len() {
-            self.input.clear();
-        } else if self.input_offset != 0 {
-            self.input.drain(..self.input_offset);
-        }
-        self.input_offset = 0;
+    fn read_slice(
+        &mut self,
+        scratch: &mut [u8],
+        max_bytes: usize,
+        budget: &mut StreamBudget,
+        now: Instant,
+    ) -> io::Result<ScratchRead> {
         loop {
             if !budget.take_read() {
-                return Ok(StreamRead::Yielded);
+                return Ok(ScratchRead::Yielded);
             }
-            let capacity = MAX_QUEUE
-                .saturating_sub(self.input.len())
-                .min(scratch.len())
-                .min(budget.bytes);
+            let capacity = max_bytes.min(scratch.len()).min(budget.bytes);
             if capacity == 0 {
                 return Err(io::Error::other("stream input limit"));
             }
@@ -419,32 +458,31 @@ impl Connection {
                 // A prior TLS read can leave decoded records behind a yield.
                 // Drain them before waiting for another socket readiness edge.
                 match tls.reader().read(scratch) {
-                    Ok(0) => return Ok(StreamRead::Closed),
+                    Ok(0) => return Ok(ScratchRead::Closed),
                     Ok(n) => {
-                        self.input.extend_from_slice(&scratch[..n]);
                         budget.bytes -= n;
-                        self.last_active = Instant::now();
-                        return Ok(StreamRead::Data);
+                        self.last_active = now;
+                        return Ok(ScratchRead::Data(n));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
                 }
                 if !budget.take_read() {
-                    return Ok(StreamRead::Yielded);
+                    return Ok(ScratchRead::Yielded);
                 }
                 // Charge encrypted/control work too. A nonzero capacity keeps
                 // this bounded reader from turning an exhausted budget into EOF.
                 let mut socket = (&mut self.socket).take(capacity as u64);
                 match tls.read_tls(&mut socket) {
-                    Ok(0) => return Ok(StreamRead::Closed),
+                    Ok(0) => return Ok(ScratchRead::Closed),
                     Ok(n) => {
                         budget.bytes -= n;
                         tls.process_new_packets().map_err(io::Error::other)?;
-                        self.last_active = Instant::now();
+                        self.last_active = now;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(StreamRead::Pending);
+                        return Ok(ScratchRead::Pending);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
@@ -452,19 +490,49 @@ impl Connection {
                 continue;
             }
             match self.socket.read(scratch) {
-                Ok(0) => return Ok(StreamRead::Closed),
+                Ok(0) => return Ok(ScratchRead::Closed),
                 Ok(n) => {
-                    self.input.extend_from_slice(&scratch[..n]);
                     budget.bytes -= n;
-                    self.last_active = Instant::now();
-                    return Ok(StreamRead::Data);
+                    self.last_active = now;
+                    return Ok(ScratchRead::Data(n));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(StreamRead::Pending);
+                    return Ok(ScratchRead::Pending);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    #[cfg(all(test, feature = "tls"))]
+    fn read(&mut self, scratch: &mut [u8], budget: &mut StreamBudget) -> io::Result<StreamRead> {
+        self.read_at(scratch, budget, Instant::now())
+    }
+
+    fn read_at(
+        &mut self,
+        scratch: &mut [u8],
+        budget: &mut StreamBudget,
+        now: Instant,
+    ) -> io::Result<StreamRead> {
+        // Leave the consumed prefix in place on a frame-budget yield; compact
+        // only when another read needs space, avoiding a copy per frame.
+        if self.input_offset == self.input.len() {
+            self.input.clear();
+        } else if self.input_offset != 0 {
+            self.input.drain(..self.input_offset);
+        }
+        self.input_offset = 0;
+        let max_bytes = MAX_QUEUE.saturating_sub(self.input.len());
+        match self.read_slice(scratch, max_bytes, budget, now)? {
+            ScratchRead::Data(n) => {
+                self.input.extend_from_slice(&scratch[..n]);
+                Ok(StreamRead::Data)
+            }
+            ScratchRead::Pending => Ok(StreamRead::Pending),
+            ScratchRead::Closed => Ok(StreamRead::Closed),
+            ScratchRead::Yielded => Ok(StreamRead::Yielded),
         }
     }
 
@@ -527,17 +595,32 @@ impl Connection {
     }
 }
 
+/// Wakes a blocked [`Server::poll_once`] call immediately, for example on
+/// shutdown or a live policy or peer update.
+#[derive(Clone, Debug)]
+pub struct WakeHandle(Arc<mio::Waker>);
+
+impl WakeHandle {
+    pub fn wake(&self) -> io::Result<()> {
+        self.0.wake()
+    }
+}
+
 /// Embed this server and drive `poll_once`, or use the standalone executable.
 /// No room IDs, participant list, discovery, media keys or hosted defaults.
 pub struct Server {
     config: Config,
+    standalone_binding: bool,
     poll: Poll,
+    waker: Arc<mio::Waker>,
     events: Events,
     listener: UdpSocket,
     tcp: TcpListener,
+    local_listener: Option<UdpSocket>,
+    local_tcp: Option<TcpListener>,
     #[cfg(feature = "tls")]
     tls_listener: Option<TcpListener>,
-    allocations: HashMap<Client, Allocation>,
+    allocations: AllocationStore,
     #[cfg(not(feature = "direct-index"))]
     relays: HashMap<Token, Client>,
     #[cfg(feature = "direct-index")]
@@ -547,13 +630,21 @@ pub struct Server {
     /// Live allocations' advertised relay port to local relay port, and back.
     own_public_to_local: HashMap<u16, u16>,
     own_local_to_public: HashMap<u16, u16>,
+    /// Live allocations keyed by advertised and bound local port for
+    /// in-process hairpinning when the relay IP routes through a tunnel.
+    own_public_targets: HashMap<u16, (Client, usize)>,
+    own_local_targets: HashMap<u16, (Client, usize)>,
+    hairpin_buf: Vec<u8>,
     next_relay_mapping: usize,
     next_relay_port: u16,
-    connections: HashMap<Token, Connection>,
+    connections: ConnectionSlots,
     // Empty storage lent to one plain TCP peer receive dispatch at a time.
     tcp_return_output: Vec<u8>,
     pending_streams: VecDeque<Token>,
+    pending_io: HashSet<Token>,
+    #[cfg(not(feature = "direct-index"))]
     next_token: usize,
+    rng: TransactionRng,
     nonces: auth::Nonces,
     /// Budget for address-verified sources; see `admit_request`.
     requests: Bucket,
@@ -567,6 +658,7 @@ pub struct Server {
     epoch: Instant,
     sweep_at: Instant,
     policy_at: Instant,
+    policy_changed: Option<Arc<AtomicBool>>,
     input: Vec<u8>,
     stats: Stats,
     transport: TransportCounters,
@@ -574,6 +666,8 @@ pub struct Server {
     aggregate: Option<Bucket>,
     /// Unix seconds of the newest allocation made from a non-local address.
     last_remote_allocation: Option<u64>,
+    /// Answers whether an address is this host's own; see `policy`.
+    host_probe: fn(IpAddr) -> bool,
 }
 
 /// Most connections without an allocation that one source may hold: half of
@@ -705,10 +799,12 @@ impl Server {
     fn connected_client(&self, client: Client, token: Token) -> Option<UdpSocket> {
         #[cfg(unix)]
         {
-            let Client::Datagram(peer) = client else {
-                return None;
+            let (peer, listener) = match client {
+                Client::Datagram(peer) => (peer, &self.listener),
+                Client::LocalDatagram(peer) => (peer, self.local_listener.as_ref()?),
+                Client::Stream(_) => return None,
             };
-            let address = self.listener.local_addr().ok()?;
+            let address = listener.local_addr().ok()?;
             // A concrete IPv4 bind preserves the exact client-facing 5-tuple.
             // Wildcard and IPv6 listeners retain the standard portable path.
             if !address.is_ipv4() || address.ip().is_unspecified() || !peer.is_ipv4() {
@@ -739,28 +835,33 @@ impl Server {
     }
 
     #[cfg(feature = "connected-udp")]
-    fn receive_client_socket(&mut self, token: Token, input: &mut [u8]) {
-        let Some(client) = self.relays.get(&token).copied() else {
-            return;
+    fn receive_client_socket_at(&mut self, token: Token, input: &mut [u8], now: Instant) -> bool {
+        let Some((client, slot)) = self.relay_slot(token) else {
+            return false;
         };
-        let Client::Datagram(peer) = client else {
-            return;
+        let (Client::Datagram(peer) | Client::LocalDatagram(peer)) = client else {
+            return false;
         };
-        loop {
+        for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let Some(socket) = self
                 .allocations
-                .get_mut(&client)
+                .get_slot_for_mut(slot, client)
                 .and_then(|a| a.client_socket.as_mut())
             else {
-                return;
+                return false;
             };
             let n = match socket.recv(input) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return,
+                Err(_) => return false,
             };
-            self.receive(client, peer, &input[..n]);
+            if n != 0 && input[0] >> 6 == 1 {
+                self.forward_channel_slot(client, slot, &input[..n], now);
+            } else {
+                self.receive_at(client, peer, &input[..n], now);
+            }
         }
+        true
     }
 
     pub fn bind(config: Config) -> io::Result<Self> {
@@ -809,6 +910,11 @@ impl Server {
                 "allocation limit exceeds readiness slot capacity",
             ));
         }
+        if config.max_connections > (ConnectionSlots::MASK >> 2) - 1 {
+            return Err(io::Error::other(
+                "connection limit exceeds readiness slot capacity",
+            ));
+        }
         if config.secret.len() < 32
             || config.realm.is_empty()
             || config.realm.len() > 128
@@ -832,14 +938,37 @@ impl Server {
                 "advertised address must match relay address family",
             ));
         }
+        if let Some(local) = config.local_listen {
+            if !local.ip().is_loopback() || config.local_peer_bridge {
+                return Err(io::Error::other(
+                    "local client listener requires a loopback address and excludes peer bridging",
+                ));
+            }
+            if local.port() != 0 {
+                let listen_clash = config.listen.port() == local.port()
+                    && (config.listen.ip().is_unspecified() || config.listen.ip() == local.ip());
+                let relay_clash = config.relay_ip.is_loopback()
+                    && config.relay_port_mappings.as_ref().is_some_and(|mappings| {
+                        mappings
+                            .iter()
+                            .any(|mapping| mapping.local_port == local.port())
+                    });
+                if listen_clash || relay_clash {
+                    return Err(io::Error::other(
+                        "local client listener port collides with primary listener or relay port map",
+                    ));
+                }
+            }
+        }
         if config.local_peer_bridge
             && (!matches!(config.listen.ip(), IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
-                || !local_bridge_address(config.relay_ip)
+                || !policy::local_bridge_address(config.relay_ip)
                 || config.relay_port_range.is_none()
                 || config.allow_loopback_peers
                 || config.bridge_peer_ips.len() > 8
                 || config.bridge_peer_ips.iter().any(|ip| {
-                    !local_bridge_address(IpAddr::V4(*ip)) || IpAddr::V4(*ip) == config.relay_ip
+                    !policy::local_bridge_address(IpAddr::V4(*ip))
+                        || IpAddr::V4(*ip) == config.relay_ip
                 })
                 || config.advertised_ip.is_some_and(|ip| ip != config.relay_ip))
         {
@@ -859,11 +988,22 @@ impl Server {
             ));
         }
         let poll = Poll::new()?;
+        let waker = Arc::new(mio::Waker::new(poll.registry(), WAKER)?);
         let (mut listener, mut tcp) = Self::bind_listeners(config.listen)?;
         poll.registry()
             .register(&mut listener, UDP, Interest::READABLE)?;
         poll.registry()
             .register(&mut tcp, TCP, Interest::READABLE)?;
+        let (local_listener, local_tcp) = if let Some(local) = config.local_listen {
+            let (mut local_udp, mut local_tcp) = Self::bind_listeners(local)?;
+            poll.registry()
+                .register(&mut local_udp, LOCAL_UDP, Interest::READABLE)?;
+            poll.registry()
+                .register(&mut local_tcp, LOCAL_TCP, Interest::READABLE)?;
+            (Some(local_udp), Some(local_tcp))
+        } else {
+            (None, None)
+        };
         #[cfg(feature = "tls")]
         let tls_listener = if let Some((address, _)) = &config.tls {
             let mut listener = TcpListener::bind(*address)?;
@@ -880,24 +1020,34 @@ impl Server {
             .map(|rate| Bucket::new(rate, rate, now));
         Ok(Self {
             config,
+            standalone_binding: true,
             poll,
+            waker,
             events: Events::with_capacity(1024),
             listener,
             tcp,
+            local_listener,
+            local_tcp,
             #[cfg(feature = "tls")]
             tls_listener,
-            allocations: HashMap::new(),
+            allocations: AllocationStore::default(),
             relays: Default::default(),
             relay_ports: HashSet::new(),
             advertised_relay_ports: HashSet::new(),
             own_public_to_local: HashMap::new(),
             own_local_to_public: HashMap::new(),
+            own_public_targets: HashMap::new(),
+            own_local_targets: HashMap::new(),
+            hairpin_buf: Vec::new(),
             next_relay_mapping: 0,
             next_relay_port,
-            connections: HashMap::new(),
+            connections: ConnectionSlots::default(),
             tcp_return_output: Vec::new(),
             pending_streams: VecDeque::new(),
-            next_token: 3,
+            pending_io: HashSet::new(),
+            #[cfg(not(feature = "direct-index"))]
+            next_token: 2,
+            rng: TransactionRng::new()?,
             nonces: auth::Nonces::new()
                 .map_err(|_| io::Error::other("OS randomness unavailable"))?,
             requests: Bucket::new(VERIFIED_REQUESTS_PER_SECOND, VERIFIED_REQUEST_BURST, now),
@@ -920,16 +1070,25 @@ impl Server {
             epoch: now,
             sweep_at: now + SWEEP_INTERVAL,
             policy_at: now,
+            policy_changed: None,
             input: vec![0; MAX_PACKET + HEADROOM],
             stats: Stats::default(),
             transport: TransportCounters::default(),
             aggregate,
             last_remote_allocation: None,
+            host_probe: policy::routes_to_this_host,
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+    /// Local loopback listener address, when `Config.local_listen` is set.
+    pub fn local_client_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.local_listener
+            .as_ref()
+            .map(UdpSocket::local_addr)
+            .transpose()
     }
     pub fn stats(&self) -> Stats {
         self.stats
@@ -945,11 +1104,7 @@ impl Server {
     }
 
     pub fn relay_metrics(&self) -> RelayMetrics {
-        let udp_allocations = self
-            .allocations
-            .keys()
-            .filter(|client| matches!(client, Client::Datagram(_)))
-            .count();
+        let udp_allocations = self.transport.udp_allocations;
         RelayMetrics {
             udp_allocations,
             stream_allocations: self.allocations.len() - udp_allocations,
@@ -974,7 +1129,7 @@ impl Server {
         self.stats.forwarded_packets += frames as u64;
         self.stats.forwarded_bytes += bytes as u64;
         let counter = match client {
-            Client::Datagram(_) => &mut self.transport.udp_bytes,
+            Client::Datagram(_) | Client::LocalDatagram(_) => &mut self.transport.udp_bytes,
             Client::Stream(_) => &mut self.transport.stream_bytes,
         };
         *counter = counter.saturating_add(bytes as u64);
@@ -1018,7 +1173,8 @@ impl Server {
         if !self.config.local_peer_bridge
             || peers.len() > 8
             || peers.iter().any(|ip| {
-                !local_bridge_address(IpAddr::V4(*ip)) || IpAddr::V4(*ip) == self.config.relay_ip
+                !policy::local_bridge_address(IpAddr::V4(*ip))
+                    || IpAddr::V4(*ip) == self.config.relay_ip
             })
         {
             return Err(io::Error::other("invalid bridge peer aliases"));
@@ -1050,13 +1206,29 @@ impl Server {
         self.relay_ports.iter().copied()
     }
 
+    #[cfg(not(feature = "direct-index"))]
     fn token(&mut self) -> Token {
-        #[cfg(not(feature = "direct-index"))]
-        let token = Token(self.next_token);
-        #[cfg(feature = "direct-index")]
-        let token = Token((self.next_token << 2) | 3);
+        let token = Token(self.next_token << 2);
         self.next_token += 1;
         token
+    }
+
+    fn relay_slot(&self, token: Token) -> Option<(Client, usize)> {
+        #[cfg(feature = "direct-index")]
+        {
+            let (client, slot) = self.relays.get_slot(&token)?;
+            if slot != usize::MAX {
+                Some((client, slot))
+            } else {
+                self.allocations.slot_of(&client).map(|slot| (client, slot))
+            }
+        }
+        #[cfg(not(feature = "direct-index"))]
+        {
+            let client = *self.relays.get(&token)?;
+            let slot = self.allocations.slot_of(&client)?;
+            Some((client, slot))
+        }
     }
 
     fn is_relay(&self, token: Token) -> bool {
@@ -1066,20 +1238,68 @@ impl Server {
         }
         #[cfg(not(feature = "direct-index"))]
         {
-            self.relays.contains_key(&token)
+            token.0 & 3 == 0 && self.relays.contains_key(&token)
+        }
+    }
+
+    /// Handle that wakes a blocked [`Server::poll_once`] call immediately.
+    pub fn waker(&self) -> WakeHandle {
+        WakeHandle(self.waker.clone())
+    }
+
+    /// Decline standalone STUN address lookups on every client listener.
+    /// Call before polling a private TURN server. Authenticated allocations
+    /// and the ICE checks carried inside them are unaffected.
+    pub fn disable_standalone_binding(&mut self) {
+        self.standalone_binding = false;
+    }
+
+    /// Opt a single relay into change-driven reclamation of idle logins.
+    /// The host sets its dedicated flag with Release ordering after changing
+    /// live access. A deadline still catches expiry and missed notifications.
+    /// Payload and control checks always consult the live authoriser directly.
+    /// Without a flag, arbitrary embedding callbacks are checked every poll.
+    pub fn watch_policy_changes(&mut self, changed: Arc<AtomicBool>) {
+        self.policy_changed = Some(changed);
+        self.policy_at = Instant::now();
+    }
+
+    fn check_policy(&mut self, now: Instant) {
+        if self.policy_changed.as_ref().is_none_or(|flag| {
+            // A read is enough for the common unchanged case. Clear before
+            // scanning so a concurrent update will trigger another pass.
+            flag.load(Ordering::Acquire) && flag.swap(false, Ordering::AcqRel)
+        }) || now >= self.policy_at
+        {
+            self.revoke_unauthorised(now);
         }
     }
 
     pub fn poll_once(&mut self, timeout: Duration) -> io::Result<()> {
-        self.revoke_unauthorised();
+        let has_state = !self.allocations.is_empty() || !self.connections.is_empty();
+        let need_pre_now = has_state
+            || (self.config.credential_authorizer.is_some() && !self.allocations.is_empty());
+        let pre_now = need_pre_now.then(Instant::now);
         let timeout = if self.config.credential_authorizer.is_some() {
-            timeout.min(Duration::from_millis(50))
+            if let Some(now) = pre_now.filter(|_| !self.allocations.is_empty()) {
+                self.check_policy(now);
+                timeout.min(self.policy_at.saturating_duration_since(now))
+            } else {
+                if let Some(flag) = &self.policy_changed {
+                    flag.swap(false, Ordering::AcqRel);
+                }
+                timeout
+            }
         } else {
             timeout
         };
         let mut events = std::mem::replace(&mut self.events, Events::with_capacity(0));
-        let wait = if self.pending_streams.is_empty() {
-            timeout.min(self.sweep_at.saturating_duration_since(Instant::now()))
+        let wait = if self.pending_streams.is_empty() && self.pending_io.is_empty() {
+            if let Some(now) = pre_now.filter(|_| has_state) {
+                timeout.min(self.sweep_at.saturating_duration_since(now))
+            } else {
+                timeout
+            }
         } else {
             Duration::ZERO
         };
@@ -1091,27 +1311,27 @@ impl Server {
                 Err(e)
             };
         }
+        let now = Instant::now();
+        // A policy update can arrive while the poll is blocked. Reclaim
+        // revoked streams before servicing their writable events.
+        if self.policy_changed.is_some() && !self.allocations.is_empty() {
+            self.check_policy(now);
+        }
         let mut input = std::mem::take(&mut self.input);
+        // Mio need not send a second edge after a partial drain. Resume a
+        // yielded socket once, even when the poll did not mention it again.
+        // Stale generation-tagged tokens disappear on their next dispatch.
+        if !self.pending_io.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_io);
+            pending.retain(|&token| self.dispatch_io(token, &mut input, now));
+            self.pending_io = pending;
+        }
         for event in &events {
             let token = event.token();
-            if token == UDP {
-                loop {
-                    match self.listener.recv_from(&mut input) {
-                        Ok((n, peer)) => self.receive(Client::Datagram(peer), peer, &input[..n]),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            } else if token == TCP || token == TLS {
-                self.accept(token);
-            } else if self.is_relay(token) {
-                self.receive_peer(token, &mut input);
-            } else if cfg!(feature = "connected-udp") && token.0 & 3 == 2 {
-                #[cfg(feature = "connected-udp")]
-                self.receive_client_socket(token, &mut input);
-            } else {
-                self.queue_stream(token);
+            if (self.pending_io.is_empty() || !self.pending_io.contains(&token))
+                && self.dispatch_io(token, &mut input, now)
+            {
+                self.pending_io.insert(token);
             }
         }
         // A yielded stream waits until the next poll, so each ready client and
@@ -1124,17 +1344,67 @@ impl Server {
             if let Some(conn) = self.connections.get_mut(&token) {
                 conn.queued = false;
             }
-            self.stream(token, &mut input);
+            self.stream_at(token, &mut input, now);
         }
         self.input = input;
         self.events = events;
-        if Instant::now() >= self.sweep_at {
-            self.sweep();
+        if (!self.allocations.is_empty() || !self.connections.is_empty()) && now >= self.sweep_at {
+            self.sweep_at(now);
         }
         Ok(())
     }
 
+    /// True means the socket used its turn before reaching WouldBlock.
+    fn dispatch_io(&mut self, token: Token, input: &mut [u8], now: Instant) -> bool {
+        if token == WAKER {
+            return false;
+        }
+        if token == UDP {
+            for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+                match self.listener.recv_from(input) {
+                    Ok((n, peer)) => {
+                        self.receive_at(Client::Datagram(peer), peer, &input[..n], now)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            return true;
+        }
+        if token == LOCAL_UDP {
+            for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+                let recv = self.local_listener.as_ref().map(|l| l.recv_from(input));
+                match recv {
+                    Some(Ok((n, peer))) => {
+                        self.receive_at(Client::LocalDatagram(peer), peer, &input[..n], now);
+                    }
+                    Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    _ => return false,
+                }
+            }
+            return true;
+        }
+        if token == TCP || token == TLS || token == LOCAL_TCP {
+            return self.accept(token, now);
+        }
+        if self.is_relay(token) {
+            return self.receive_peer_at(token, input, now);
+        }
+        #[cfg(feature = "connected-udp")]
+        if token.0 & 3 == 2 {
+            return self.receive_client_socket_at(token, input, now);
+        }
+        self.queue_stream(token);
+        false
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn send_client(&mut self, client: Client, bytes: &[u8]) {
+        self.send_client_at(client, bytes, Instant::now());
+    }
+
+    fn send_client_at(&mut self, client: Client, bytes: &[u8], now: Instant) {
         // Check the externally observable teardown boundary in unit tests,
         // before any success bytes can reach a concurrently running client.
         #[cfg(test)]
@@ -1148,37 +1418,63 @@ impl Server {
                 "zero-lifetime success must follow allocation/socket teardown"
             );
         }
-        self.send_client_packet(client, bytes, false);
+        self.send_client_packet_at(client, bytes, false, now);
     }
 
-    /// Returns whether the whole packet was accepted. UDP relay overload drops
-    /// the new packet; it must not truncate queued stream frames or allocations.
-    fn send_client_packet(&mut self, client: Client, bytes: &[u8], relay_payload: bool) -> bool {
-        self.send_client_packet_inner(client, bytes, relay_payload, false, false)
+    fn send_client_packet_at(
+        &mut self,
+        client: Client,
+        bytes: &[u8],
+        relay_payload: bool,
+        now: Instant,
+    ) -> bool {
+        self.send_client_packet_inner_at(client, bytes, relay_payload, false, false, now)
     }
 
-    fn send_client_packet_inner(
+    fn send_datagram_with(
+        client: Client,
+        #[cfg(feature = "connected-udp")] client_socket: Option<&UdpSocket>,
+        listener: &UdpSocket,
+        local_listener: Option<&UdpSocket>,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        #[cfg(feature = "connected-udp")]
+        if let Some(socket) = client_socket {
+            return socket.send(bytes);
+        }
+        match client {
+            Client::Datagram(peer) => listener.send_to(bytes, peer),
+            Client::LocalDatagram(peer) => local_listener
+                .ok_or_else(|| io::Error::other("missing local client listener"))?
+                .send_to(bytes, peer),
+            Client::Stream(_) => Err(io::Error::other("not a datagram client")),
+        }
+    }
+
+    fn send_client_packet_inner_at(
         &mut self,
         client: Client,
         bytes: &[u8],
         relay_payload: bool,
         defer_tcp_return: bool,
         reuse_large_empty_output: bool,
+        now: Instant,
     ) -> bool {
         match client {
-            Client::Datagram(peer) => {
+            Client::Datagram(_) | Client::LocalDatagram(_) => {
                 #[cfg(feature = "connected-udp")]
-                let result = if let Some(socket) = self
+                let client_socket = self
                     .allocations
                     .get(&client)
-                    .and_then(|a| a.client_socket.as_ref())
-                {
-                    socket.send(bytes)
-                } else {
-                    self.listener.send_to(bytes, peer)
-                };
-                #[cfg(not(feature = "connected-udp"))]
-                let result = self.listener.send_to(bytes, peer);
+                    .and_then(|a| a.client_socket.as_ref());
+                let result = Self::send_datagram_with(
+                    client,
+                    #[cfg(feature = "connected-udp")]
+                    client_socket,
+                    &self.listener,
+                    self.local_listener.as_ref(),
+                    bytes,
+                );
                 if result.is_err() {
                     self.stats.dropped_packets += 1;
                     false
@@ -1219,31 +1515,84 @@ impl Server {
                     self.stats.dropped_packets += 1;
                     return false;
                 }
-                // Singleton returns normally fit the connection's existing
-                // buffer. Only borrow for a large first frame that would
-                // otherwise leave growth retained on an idle connection.
-                let lent_output = relay_payload
-                    && reuse_large_empty_output
-                    && bytes.len() > conn.output.capacity()
+                let plain_tcp = {
+                    #[cfg(feature = "tls")]
+                    {
+                        conn.tls.is_none()
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    {
+                        true
+                    }
+                };
+                // Immediate plain TCP write when nothing is pending avoids copying
+                // or growing connection buffers when the kernel accepts the write.
+                let mut to_queue = bytes;
+                let mut already_blocked = false;
+                if plain_tcp
+                    && !defer_tcp_return
                     && conn.output.is_empty()
                     && conn.written == 0
-                    && {
-                        #[cfg(feature = "tls")]
-                        {
-                            conn.tls.is_none()
+                    && bytes.len() <= MAX_QUEUE
+                {
+                    loop {
+                        match conn.socket.write(to_queue) {
+                            Ok(n) if n == to_queue.len() => {
+                                conn.last_active = now;
+                                if conn
+                                    .update_interest(self.poll.registry(), token, false)
+                                    .is_err()
+                                {
+                                    self.fail_stream(token);
+                                    if relay_payload {
+                                        self.stats.dropped_packets += 1;
+                                    }
+                                    return false;
+                                }
+                                return true;
+                            }
+                            Ok(0) => {
+                                already_blocked = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                to_queue = &to_queue[n..];
+                                conn.last_active = now;
+                                already_blocked = true;
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                already_blocked = true;
+                                break;
+                            }
+                            Err(_) => {
+                                self.fail_stream(token);
+                                if relay_payload {
+                                    self.stats.dropped_packets += 1;
+                                }
+                                return false;
+                            }
                         }
-                        #[cfg(not(feature = "tls"))]
-                        {
-                            true
-                        }
-                    };
+                    }
+                }
+                // A singleton larger than the connection's current buffer
+                // can use shared storage without retaining the growth.
+                let lent_output = relay_payload
+                    && reuse_large_empty_output
+                    && to_queue.len() > conn.output.capacity()
+                    && conn.output.is_empty()
+                    && conn.written == 0
+                    && plain_tcp;
                 if lent_output {
                     debug_assert!(self.tcp_return_output.is_empty());
                     std::mem::swap(&mut conn.output, &mut self.tcp_return_output);
                 }
-                let result = conn.queue(bytes).and_then(|()| {
+                let result = conn.queue_at(to_queue, now).and_then(|()| {
                     if defer_tcp_return {
                         Ok(false)
+                    } else if already_blocked {
+                        Ok(!conn.output.is_empty())
                     } else {
                         conn.flush()
                     }
@@ -1304,27 +1653,32 @@ impl Server {
             >= cap
     }
 
-    fn accept(&mut self, listener: Token) {
-        loop {
+    fn accept(&mut self, listener: Token, now: Instant) -> bool {
+        for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
             let accepted = if listener == TCP {
                 self.tcp.accept()
+            } else if listener == LOCAL_TCP {
+                let Some(local_tcp) = &self.local_tcp else {
+                    return false;
+                };
+                local_tcp.accept()
             } else {
                 #[cfg(feature = "tls")]
                 {
                     let Some(tls) = &self.tls_listener else {
-                        return;
+                        return false;
                     };
                     tls.accept()
                 }
                 #[cfg(not(feature = "tls"))]
                 {
-                    return;
+                    return false;
                 }
             };
             let (mut socket, peer) = match accepted {
                 Ok(value) => value,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => return false,
             };
             if self.connections.len() >= self.config.max_connections {
                 self.transport.refused_streams = self.transport.refused_streams.saturating_add(1);
@@ -1334,18 +1688,6 @@ impl Server {
                 self.transport.refused_streams = self.transport.refused_streams.saturating_add(1);
                 continue;
             }
-            let token = self.token();
-            if socket.set_nodelay(true).is_err()
-                || self
-                    .poll
-                    .registry()
-                    .register(&mut socket, token, Interest::READABLE)
-                    .is_err()
-            {
-                self.transport.stream_errors = self.transport.stream_errors.saturating_add(1);
-                continue;
-            }
-            let now = Instant::now();
             #[cfg(feature = "tls")]
             let tls = if listener == TLS {
                 let Some((_, config)) = &self.config.tls else {
@@ -1354,7 +1696,7 @@ impl Server {
                 match rustls::ServerConnection::new(config.clone()) {
                     Ok(mut conn) => {
                         conn.set_buffer_limit(Some(MAX_QUEUE));
-                        Some(conn)
+                        Some(Box::new(conn))
                     }
                     Err(_) => {
                         self.transport.stream_errors =
@@ -1365,14 +1707,29 @@ impl Server {
             } else {
                 None
             };
-            self.connections.insert(
+            let token = self.connections.reserve();
+            if socket.set_nodelay(true).is_err()
+                || self
+                    .poll
+                    .registry()
+                    .register(&mut socket, token, Interest::READABLE)
+                    .is_err()
+            {
+                self.connections.cancel(token);
+                self.transport.stream_errors = self.transport.stream_errors.saturating_add(1);
+                continue;
+            }
+            self.connections.fill(
                 token,
                 Connection {
                     socket,
                     peer,
-                    input: Vec::with_capacity(4096),
+                    allocation: None,
+                    // Idle clients need no application buffers. Grow on
+                    // demand, retaining the same per-stream queue limits.
+                    input: Vec::new(),
                     input_offset: 0,
-                    output: Vec::with_capacity(4096),
+                    output: Vec::new(),
                     written: 0,
                     writable_interest: false,
                     queued: false,
@@ -1383,6 +1740,7 @@ impl Server {
                 },
             );
         }
+        true
     }
 
     fn queue_stream(&mut self, token: Token) {
@@ -1395,7 +1753,12 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     fn stream(&mut self, token: Token, scratch: &mut [u8]) {
+        self.stream_at(token, scratch, Instant::now());
+    }
+
+    fn stream_at(&mut self, token: Token, scratch: &mut [u8], now: Instant) {
         let mut budget = StreamBudget::new();
         let mut yielded = false;
         loop {
@@ -1403,6 +1766,85 @@ impl Server {
                 return;
             };
             let peer = conn.peer;
+            let mut alloc_slot = conn.allocation;
+            // Aligned empty-buffer fast path: parse complete frames directly
+            // from scratch without copying or allocating conn.input.
+            if conn.input_offset == conn.input.len() {
+                conn.input.clear();
+                conn.input_offset = 0;
+                if budget.frames == 0 {
+                    yielded = true;
+                    break;
+                }
+                let n = match conn.read_slice(scratch, MAX_QUEUE, &mut budget, now) {
+                    Ok(ScratchRead::Data(n)) => n,
+                    Ok(ScratchRead::Pending) => break,
+                    Ok(ScratchRead::Yielded) => {
+                        yielded = true;
+                        break;
+                    }
+                    Ok(ScratchRead::Closed) => {
+                        self.close(token);
+                        return;
+                    }
+                    Err(_) => {
+                        self.fail_stream(token);
+                        return;
+                    }
+                };
+                let mut used = 0;
+                let mut invalid = false;
+                while budget.frames != 0 {
+                    let Some(len) = wire::frame_len(&scratch[used..n]) else {
+                        break;
+                    };
+                    if len == 0 || len > MAX_PACKET {
+                        invalid = true;
+                        break;
+                    }
+                    if n - used < len {
+                        break;
+                    }
+                    let frame = &scratch[used..used + len];
+                    if frame[0] >> 6 == 1 {
+                        if let Some(slot) = alloc_slot {
+                            self.forward_channel_slot(Client::Stream(token), slot, frame, now);
+                        } else {
+                            self.receive_at(Client::Stream(token), peer, frame, now);
+                        }
+                    } else {
+                        self.receive_at(Client::Stream(token), peer, frame, now);
+                        alloc_slot = self.connections.get(&token).and_then(|c| c.allocation);
+                    }
+                    used += len;
+                    budget.frames -= 1;
+                    if !self.connections.contains_key(&token) {
+                        return;
+                    }
+                }
+                if invalid {
+                    self.fail_stream(token);
+                    return;
+                }
+                if used < n {
+                    if let Some(conn) = self.connections.get_mut(&token) {
+                        if budget.frames == 0 {
+                            conn.input.extend_from_slice(&scratch[..n]);
+                            conn.input_offset = used;
+                            yielded = true;
+                            break;
+                        }
+                        conn.input.extend_from_slice(&scratch[used..n]);
+                        conn.input_offset = 0;
+                    }
+                    continue;
+                }
+                if budget.frames == 0 {
+                    yielded = true;
+                    break;
+                }
+                continue;
+            }
             let bytes = std::mem::take(&mut conn.input);
             let mut used = conn.input_offset;
             let mut invalid = false;
@@ -1417,7 +1859,17 @@ impl Server {
                 if bytes.len() - used < len {
                     break;
                 }
-                self.receive(Client::Stream(token), peer, &bytes[used..used + len]);
+                let frame = &bytes[used..used + len];
+                if frame[0] >> 6 == 1 {
+                    if let Some(slot) = alloc_slot {
+                        self.forward_channel_slot(Client::Stream(token), slot, frame, now);
+                    } else {
+                        self.receive_at(Client::Stream(token), peer, frame, now);
+                    }
+                } else {
+                    self.receive_at(Client::Stream(token), peer, frame, now);
+                    alloc_slot = self.connections.get(&token).and_then(|c| c.allocation);
+                }
                 used += len;
                 budget.frames -= 1;
                 if !self.connections.contains_key(&token) {
@@ -1435,7 +1887,7 @@ impl Server {
                     yielded = true;
                     break;
                 }
-                match conn.read(scratch, &mut budget) {
+                match conn.read_at(scratch, &mut budget, now) {
                     Ok(StreamRead::Data) => (),
                     Ok(StreamRead::Pending) => break,
                     Ok(StreamRead::Yielded) => {
@@ -1481,8 +1933,39 @@ impl Server {
         self.remove_allocation(Client::Stream(token));
     }
 
+    fn insert_allocation(&mut self, client: Client, allocation: Allocation) {
+        let token = allocation.token;
+        let bound_port = allocation.bound_address.port();
+        let advertised_port = allocation.advertised_address.port();
+        let (slot, old) = self.allocations.insert_with_slot(client, allocation);
+        debug_assert!(old.is_none());
+        #[cfg(feature = "direct-index")]
+        self.relays.attach(token, slot);
+        #[cfg(not(feature = "direct-index"))]
+        let _ = token;
+        self.own_public_targets
+            .insert(advertised_port, (client, slot));
+        self.own_local_targets.insert(bound_port, (client, slot));
+        if let Client::Stream(conn_token) = client {
+            if let Some(conn) = self.connections.get_mut(&conn_token) {
+                conn.allocation = Some(slot);
+            }
+        }
+        if client.is_datagram() {
+            self.transport.udp_allocations += 1;
+        }
+    }
+
     fn remove_allocation(&mut self, client: Client) {
+        if let Client::Stream(conn_token) = client {
+            if let Some(conn) = self.connections.get_mut(&conn_token) {
+                conn.allocation = None;
+            }
+        }
         if let Some(mut allocation) = self.allocations.remove(&client) {
+            if client.is_datagram() {
+                self.transport.udp_allocations -= 1;
+            }
             #[cfg(feature = "connected-udp")]
             if let Some(socket) = &mut allocation.client_socket {
                 let _ = self.poll.registry().deregister(socket);
@@ -1494,6 +1977,10 @@ impl Server {
                 .remove(&allocation.advertised_address.port());
             self.own_local_to_public
                 .remove(&allocation.bound_address.port());
+            self.own_public_targets
+                .remove(&allocation.advertised_address.port());
+            self.own_local_targets
+                .remove(&allocation.bound_address.port());
             let _ = self.poll.registry().deregister(&mut allocation.socket);
             self.relays.remove(&allocation.token);
         }
@@ -1502,8 +1989,8 @@ impl Server {
     /// Drop allocations whose live grant ended, without rotating a shared
     /// secret or interrupting other rooms. Every payload path also checks the
     /// policy, so a continuously readable socket cannot postpone revocation.
-    fn revoke_unauthorised(&mut self) {
-        self.policy_at = Instant::now() + Duration::from_millis(50);
+    fn revoke_unauthorised(&mut self, now: Instant) {
+        self.policy_at = now + Duration::from_millis(50);
         let Some(authorizer) = &self.config.credential_authorizer else {
             return;
         };
@@ -1517,7 +2004,7 @@ impl Server {
         for client in revoked {
             match client {
                 Client::Stream(token) => self.close(token),
-                Client::Datagram(_) => self.remove_allocation(client),
+                Client::Datagram(_) | Client::LocalDatagram(_) => self.remove_allocation(client),
             }
         }
     }
@@ -1533,8 +2020,12 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     fn sweep(&mut self) {
-        let now = Instant::now();
+        self.sweep_at(Instant::now());
+    }
+
+    fn sweep_at(&mut self, now: Instant) {
         self.expire_allocations(now);
         for a in self.allocations.values_mut() {
             a.permissions.retain(|p| p.expires > now);
@@ -1544,7 +2035,7 @@ impl Server {
             .connections
             .iter()
             .filter_map(|(t, c)| {
-                let active = self.allocations.contains_key(&Client::Stream(*t));
+                let active = c.allocation.is_some();
                 ((!active && now.duration_since(c.created) > Duration::from_secs(15))
                     || now.duration_since(c.last_active) > Duration::from_secs(600))
                 .then_some(*t)
@@ -1558,13 +2049,14 @@ impl Server {
 }
 
 impl Server {
-    fn error(
+    fn error_at(
         &mut self,
         client: Client,
         peer: SocketAddr,
         message: &Message<'_>,
         code: u16,
         key: Option<&[u8]>,
+        now: Instant,
     ) {
         let mut b = Builder::new(message.method, 3, message.transaction);
         let text = match code {
@@ -1593,17 +2085,18 @@ impl Server {
                     .as_bytes(),
             );
         }
-        self.send_client(client, &b.finish(key));
+        self.send_client_at(client, &b.finish(key), now);
     }
 
-    fn authenticate(
+    fn authenticate_at(
         &mut self,
         client: Client,
         peer: SocketAddr,
         m: &Message<'_>,
+        now: Instant,
     ) -> Option<(String, [u8; 16])> {
         let Some(username) = m.attr(USERNAME).and_then(|b| std::str::from_utf8(b).ok()) else {
-            self.error(client, peer, m, 401, None);
+            self.error_at(client, peer, m, 401, None, now);
             return None;
         };
         if m.attr(REALM) != Some(self.config.realm.as_bytes())
@@ -1614,20 +2107,20 @@ impl Server {
                 .as_ref()
                 .is_some_and(|allow| !allow(username))
         {
-            self.error(client, peer, m, 401, None);
+            self.error_at(client, peer, m, 401, None, now);
             return None;
         }
         let password = auth::credential(&self.config.secret, username);
         let key = auth::key(username, &self.config.realm, &password);
         if !m.verify(&key) {
-            self.error(client, peer, m, 401, None);
+            self.error_at(client, peer, m, 401, None, now);
             return None;
         }
         if !m.attr(NONCE).is_some_and(|nonce| {
             self.nonces
                 .valid(nonce, unix_time(), peer.ip(), &self.config.realm)
         }) {
-            self.error(client, peer, m, 438, Some(&key));
+            self.error_at(client, peer, m, 438, Some(&key), now);
             return None;
         }
         if self
@@ -1635,7 +2128,7 @@ impl Server {
             .get(&client)
             .is_some_and(|a| a.username != username)
         {
-            self.error(client, peer, m, 441, Some(&key));
+            self.error_at(client, peer, m, 441, Some(&key), now);
             return None;
         }
         Some((username.to_owned(), key))
@@ -1685,7 +2178,7 @@ impl Server {
         }
         let verified = match client {
             Client::Stream(_) => true,
-            Client::Datagram(_) => {
+            Client::Datagram(_) | Client::LocalDatagram(_) => {
                 peer.ip().to_canonical().is_loopback()
                     || m.attr(NONCE).is_some_and(|nonce| {
                         self.nonces
@@ -1731,15 +2224,94 @@ impl Server {
         }
     }
 
+    fn forward_channel_slot(&mut self, client: Client, slot: usize, bytes: &[u8], now: Instant) {
+        if self.config.credential_authorizer.is_some() && now >= self.policy_at {
+            self.revoke_unauthorised(now);
+        }
+        let Some((number, data)) = wire::channel(bytes) else {
+            return;
+        };
+        let Some(a) = self.allocations.get_slot_for_mut(slot, client).filter(|a| {
+            a.expires > now
+                && self
+                    .config
+                    .credential_authorizer
+                    .as_ref()
+                    .is_none_or(|allow| allow(&a.username))
+        }) else {
+            return;
+        };
+        let Some(channel) = a
+            .channels
+            .iter()
+            .find(|c| c.number == number && c.expires > now)
+        else {
+            return;
+        };
+        if channel.dynamic_policy
+            && !policy::allowed_peer(
+                &self.config,
+                &self.relay_ports,
+                &self.advertised_relay_ports,
+                channel.peer,
+            )
+        {
+            self.stats.dropped_packets += 1;
+            return;
+        }
+        if !a
+            .permissions
+            .iter()
+            .any(|p| p.ip == channel.peer.ip() && p.expires > now)
+            || !Self::within_budget(&mut a.bandwidth, &mut self.aggregate, data.len(), now)
+        {
+            self.stats.dropped_packets += 1;
+            return;
+        }
+        if let Some((dst_client, dst_slot, use_advertised)) = Self::own_allocation_target(
+            &self.config,
+            &self.own_public_targets,
+            &self.own_local_targets,
+            channel.peer,
+        ) {
+            let sender_source = if use_advertised {
+                a.advertised_address
+            } else {
+                a.bound_address
+            };
+            self.forwarded(client, data.len());
+            self.deliver_to_own_allocation(
+                dst_client,
+                dst_slot,
+                sender_source,
+                !use_advertised,
+                data,
+                now,
+            );
+            return;
+        }
+        let target =
+            policy::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
+        if a.socket.send_to(data, target).is_ok() {
+            self.forwarded(client, data.len());
+        } else {
+            self.stats.dropped_packets += 1;
+        }
+    }
+
+    #[cfg(test)]
     fn receive(&mut self, client: Client, peer: SocketAddr, bytes: &[u8]) {
-        if self.config.credential_authorizer.is_some() && Instant::now() >= self.policy_at {
-            self.revoke_unauthorised();
+        self.receive_at(client, peer, bytes, Instant::now());
+    }
+
+    fn receive_at(&mut self, client: Client, peer: SocketAddr, bytes: &[u8], now: Instant) {
+        if self.config.credential_authorizer.is_some() && now >= self.policy_at {
+            self.revoke_unauthorised(now);
         }
         if bytes.first().is_some_and(|b| b >> 6 == 1) {
             let Some((number, data)) = wire::channel(bytes) else {
                 return;
             };
-            let now = Instant::now();
             let Some(a) = self.allocations.get_mut(&client).filter(|a| {
                 a.expires > now
                     && self
@@ -1757,12 +2329,14 @@ impl Server {
             else {
                 return;
             };
-            if !Self::allowed_peer(
-                &self.config,
-                &self.relay_ports,
-                &self.advertised_relay_ports,
-                channel.peer,
-            ) {
+            if channel.dynamic_policy
+                && !policy::allowed_peer(
+                    &self.config,
+                    &self.relay_ports,
+                    &self.advertised_relay_ports,
+                    channel.peer,
+                )
+            {
                 self.stats.dropped_packets += 1;
                 return;
             }
@@ -1775,8 +2349,30 @@ impl Server {
                 self.stats.dropped_packets += 1;
                 return;
             }
+            if let Some((dst_client, dst_slot, use_advertised)) = Self::own_allocation_target(
+                &self.config,
+                &self.own_public_targets,
+                &self.own_local_targets,
+                channel.peer,
+            ) {
+                let sender_source = if use_advertised {
+                    a.advertised_address
+                } else {
+                    a.bound_address
+                };
+                self.forwarded(client, data.len());
+                self.deliver_to_own_allocation(
+                    dst_client,
+                    dst_slot,
+                    sender_source,
+                    !use_advertised,
+                    data,
+                    now,
+                );
+                return;
+            }
             let target =
-                Self::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
+                policy::own_local_target(&self.config, &self.own_public_to_local, channel.peer);
             if a.socket.send_to(data, target).is_ok() {
                 self.forwarded(client, data.len());
             } else {
@@ -1788,7 +2384,7 @@ impl Server {
             return;
         };
         if m.class == 1 && m.method == SEND {
-            self.send_indication(client, &m);
+            self.send_indication_at(client, &m, now);
             return;
         }
         if m.class != 0 {
@@ -1803,16 +2399,20 @@ impl Server {
             let count = &mut self.transport.requests[index];
             *count = count.saturating_add(1);
         }
-        if !self.admit_request(client, peer, &m, Instant::now(), unix_time) {
+        if !self.admit_request(client, peer, &m, now, unix_time) {
             return;
         }
         if m.method == BINDING {
+            if !self.standalone_binding {
+                self.error_at(client, peer, &m, 403, None, now);
+                return;
+            }
             let mut b = Builder::new(BINDING, 2, m.transaction);
             b.address(MAPPED, peer);
-            self.send_client(client, &b.finish(None));
+            self.send_client_at(client, &b.finish(None), now);
             return;
         }
-        let Some((username, key)) = self.authenticate(client, peer, &m) else {
+        let Some((username, key)) = self.authenticate_at(client, peer, &m, now) else {
             return;
         };
         let mut unknown: Vec<u16> = Vec::new();
@@ -1841,62 +2441,63 @@ impl Server {
             error.extend_from_slice(b"Unknown Attribute");
             let unknown: Vec<u8> = unknown.iter().flat_map(|t| t.to_be_bytes()).collect();
             b.attr(ERROR, &error).attr(UNKNOWN, &unknown);
-            self.send_client(client, &b.finish(Some(&key)));
+            self.send_client_at(client, &b.finish(Some(&key)), now);
             return;
         }
         match m.method {
-            ALLOCATE => self.allocate(client, peer, &m, username, key),
+            ALLOCATE => self.allocate_at(client, peer, &m, username, key, now),
             REFRESH | PERMISSION | CHANNEL_BIND => {
                 if self
                     .allocations
                     .get(&client)
-                    .is_none_or(|a| a.expires <= Instant::now())
+                    .is_none_or(|a| a.expires <= now)
                 {
                     self.remove_allocation(client);
-                    self.error(client, peer, &m, 437, Some(&key));
+                    self.error_at(client, peer, &m, 437, Some(&key), now);
                     return;
                 }
                 match m.method {
-                    REFRESH => self.refresh(client, peer, &m, key),
-                    PERMISSION => self.permission(client, peer, &m, key),
-                    _ => self.channel_bind(client, peer, &m, key),
+                    REFRESH => self.refresh_at(client, peer, &m, key, now),
+                    PERMISSION => self.permission_at(client, peer, &m, key, now),
+                    _ => self.channel_bind_at(client, peer, &m, key, now),
                 }
             }
-            _ => self.error(client, peer, &m, 400, Some(&key)),
+            _ => self.error_at(client, peer, &m, 400, Some(&key), now),
         }
     }
 
-    fn allocate(
+    fn allocate_at(
         &mut self,
         client: Client,
         peer: SocketAddr,
         m: &Message<'_>,
         username: String,
         key: [u8; 16],
+        now: Instant,
     ) {
         if self
             .allocations
             .get(&client)
-            .is_some_and(|a| a.expires <= Instant::now())
+            .is_some_and(|a| a.expires <= now)
         {
             self.remove_allocation(client);
         }
         if let Some(a) = self.allocations.get(&client) {
             if a.transaction == m.transaction {
-                self.allocated(client, peer, m, &key);
+                self.allocated_at(client, peer, m, &key, now);
             } else {
-                self.error(client, peer, m, 437, Some(&key));
+                self.error_at(client, peer, m, 437, Some(&key), now);
             }
             return;
         }
         match m.attr(TRANSPORT) {
             Some([17, _, _, _]) => (),
             Some([_, _, _, _]) => {
-                self.error(client, peer, m, 442, Some(&key));
+                self.error_at(client, peer, m, 442, Some(&key), now);
                 return;
             }
             _ => {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             }
         }
@@ -1904,40 +2505,47 @@ impl Server {
             None => 1,
             Some([family @ (1 | 2), _, _, _]) => *family,
             _ => {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             }
         };
         if (family == 1) != self.config.relay_ip.is_ipv4() {
-            self.error(client, peer, m, 440, Some(&key));
+            self.error_at(client, peer, m, 440, Some(&key), now);
             return;
         }
         // Timer sweeps are periodic. An authenticated replacement must not
-        // lose quota or a bounded relay port to a lease that already ended.
-        self.expire_allocations(Instant::now());
+        // lose quota or a bounded relay port to a lease that already ended,
+        // so ended leases are dropped before anything is refused. While there
+        // is room that scan is skipped: the sweep removes them within a second.
+        if self.allocations.len() >= self.config.max_allocations
+            || self.allocations.user_count(&username) >= self.config.max_per_user
+        {
+            self.expire_allocations(now);
+        }
         if self.allocations.len() >= self.config.max_allocations {
             self.transport.allocation_quota_refusals =
                 self.transport.allocation_quota_refusals.saturating_add(1);
-            self.error(client, peer, m, 486, Some(&key));
+            self.error_at(client, peer, m, 486, Some(&key), now);
             return;
         }
-        if self
-            .allocations
-            .values()
-            .filter(|a| a.username == username)
-            .count()
-            >= self.config.max_per_user
-        {
+        if self.allocations.user_count(&username) >= self.config.max_per_user {
             self.transport.user_quota_refusals =
                 self.transport.user_quota_refusals.saturating_add(1);
-            self.error(client, peer, m, 486, Some(&key));
+            self.error_at(client, peer, m, 486, Some(&key), now);
             return;
         }
-        let socket = self.bind_relay_socket();
+        let mut socket = self.bind_relay_socket();
+        if socket.is_err() {
+            let live = self.allocations.len();
+            self.expire_allocations(now);
+            if self.allocations.len() < live {
+                socket = self.bind_relay_socket();
+            }
+        }
         let Ok(mut socket) = socket else {
             self.transport.relay_bind_failures =
                 self.transport.relay_bind_failures.saturating_add(1);
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         };
         #[cfg(not(feature = "direct-index"))]
@@ -1953,7 +2561,7 @@ impl Server {
         let Ok(bound_address) = address else {
             #[cfg(feature = "direct-index")]
             self.relays.remove(&token);
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         };
         let mut advertised_address = bound_address;
@@ -1968,7 +2576,6 @@ impl Server {
                 .expect("bound mapped port");
             advertised_address.set_port(mapping.advertised_port);
         }
-        let now = Instant::now();
         let lifetime = credential_lifetime(
             &username,
             m.number(LIFETIME)
@@ -1979,7 +2586,7 @@ impl Server {
         );
         #[cfg(feature = "connected-udp")]
         let client_socket = self.connected_client(client, token);
-        self.allocations.insert(
+        self.insert_allocation(
             client,
             Allocation {
                 socket,
@@ -2017,7 +2624,7 @@ impl Server {
         }
         #[cfg(not(feature = "direct-index"))]
         self.relays.insert(token, client);
-        self.allocated(client, peer, m, &key);
+        self.allocated_at(client, peer, m, &key, now);
     }
 
     fn bind_relay_socket(&mut self) -> io::Result<UdpSocket> {
@@ -2062,41 +2669,54 @@ impl Server {
         ))
     }
 
-    fn allocated(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: &[u8]) {
+    fn allocated_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: &[u8],
+        now: Instant,
+    ) {
         let Some(a) = self.allocations.get(&client) else {
             return;
         };
-        let lifetime = a
-            .expires
-            .saturating_duration_since(Instant::now())
+        let remaining = a.expires.saturating_duration_since(now);
+        let lifetime = remaining
             .as_secs()
-            .saturating_add(1)
+            .saturating_add(u64::from(remaining.subsec_nanos() != 0))
             .min(3600) as u32;
         let mut b = Builder::new(ALLOCATE, 2, m.transaction);
         b.address(RELAYED, a.advertised_address)
             .address(MAPPED, peer)
             .number(LIFETIME, lifetime)
             .attr(SOFTWARE, b"spry-turn");
-        self.send_client(client, &b.finish(Some(key)));
+        self.send_client_at(client, &b.finish(Some(key)), now);
     }
 
-    fn refresh(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: [u8; 16]) {
+    fn refresh_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: [u8; 16],
+        now: Instant,
+    ) {
         let a = self
             .allocations
             .get_mut(&client)
             .expect("checked allocation");
         if let Some(family) = m.attr(FAMILY) {
             if family.len() != 4 {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             }
             if (family[0] == 1) != a.advertised_address.is_ipv4() {
-                self.error(client, peer, m, 443, Some(&key));
+                self.error_at(client, peer, m, 443, Some(&key), now);
                 return;
             }
         }
         if m.attr(LIFETIME).is_some() && m.number(LIFETIME).is_none() {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
         let duration = credential_lifetime(
@@ -2106,7 +2726,7 @@ impl Server {
                 .min(self.config.max_allocation_lifetime),
             SystemTime::now(),
         );
-        a.expires = Instant::now() + duration;
+        a.expires = now + duration;
         let lifetime = duration
             .as_secs()
             .saturating_add(u64::from(duration.subsec_nanos() != 0)) as u32;
@@ -2120,11 +2740,11 @@ impl Server {
             // concrete client-facing endpoint as the removed UDP socket.
             self.remove_allocation(client);
         }
-        self.send_client(client, &b.finish(Some(&key)));
+        self.send_client_at(client, &b.finish(Some(&key)), now);
     }
 
     fn peer_allowed(&self, address: SocketAddr) -> bool {
-        Self::allowed_peer(
+        policy::allowed_peer(
             &self.config,
             &self.relay_ports,
             &self.advertised_relay_ports,
@@ -2132,158 +2752,60 @@ impl Server {
         )
     }
 
-    /// Where to send a packet addressed to `peer`. A router without NAT
-    /// loopback drops what the host sends to its own public address, so a
-    /// packet for another live allocation's advertised address goes straight
-    /// to that allocation's local socket instead. Policy and permissions are
-    /// still checked against the advertised address.
-    fn own_local_target(
-        config: &Config,
-        public_to_local: &HashMap<u16, u16>,
+    fn permission_allowed(&self, address: SocketAddr) -> bool {
+        policy::allowed_permission(
+            &self.config,
+            &self.relay_ports,
+            &self.advertised_relay_ports,
+            address,
+        )
+    }
+
+    /// Whether a permission for `ip` would let this allocation send to the
+    /// relay host itself. Permissions are what every send is checked
+    /// against, so asking here covers Send indications and channel data too.
+    fn reaches_this_host(&self, ip: IpAddr) -> bool {
+        policy::needs_host_check(&self.config, ip) && (self.host_probe)(ip)
+    }
+
+    fn permission_at(
+        &mut self,
+        client: Client,
         peer: SocketAddr,
-    ) -> SocketAddr {
-        match config.advertised_ip {
-            Some(public) if public != config.relay_ip && peer.ip() == public => public_to_local
-                .get(&peer.port())
-                .map_or(peer, |&local| SocketAddr::new(config.relay_ip, local)),
-            _ => peer,
-        }
-    }
-
-    /// How a packet from `source` is shown to the receiving allocation. One
-    /// sent by another live allocation arrives from its local socket; when
-    /// the receiver has a permission for the advertised IP, the packet is
-    /// shown as coming from that allocation's advertised address, which is
-    /// the only one its client ever learnt.
-    fn own_public_source(
-        config: &Config,
-        local_to_public: &HashMap<u16, u16>,
-        permissions: &[Permission],
+        m: &Message<'_>,
+        key: [u8; 16],
         now: Instant,
-        source: SocketAddr,
-    ) -> SocketAddr {
-        match config.advertised_ip {
-            Some(public) if public != config.relay_ip && source.ip() == config.relay_ip => {
-                match local_to_public.get(&source.port()) {
-                    Some(&port)
-                        if permissions
-                            .iter()
-                            .any(|p| p.ip == public && p.expires > now) =>
-                    {
-                        SocketAddr::new(public, port)
-                    }
-                    _ => source,
-                }
-            }
-            _ => source,
-        }
-    }
-
-    fn allowed_peer(
-        config: &Config,
-        ports: &HashSet<u16>,
-        advertised_ports: &HashSet<u16>,
-        address: SocketAddr,
-    ) -> bool {
-        if address.port() == 0 {
-            return false;
-        }
-        let ip = address.ip();
-        if config.local_peer_bridge {
-            if !local_bridge_address(ip) {
-                return false;
-            }
-            if ip == config.relay_ip {
-                return ports.contains(&address.port());
-            }
-            if !matches!(ip, IpAddr::V4(peer) if config.bridge_peer_ips.contains(&peer)) {
-                return false;
-            }
-            return config
-                .relay_port_range
-                .is_some_and(|(first, last)| (first..=last).contains(&address.port()));
-        }
-        if ip.is_unspecified() || ip.is_multicast() {
-            return false;
-        }
-        if ip.is_loopback() && !config.allow_loopback_peers {
-            return false;
-        }
-        // Mapped mode must not let the local-test loopback opt-in bypass
-        // exact ownership checks on the configured local/public relay IPs.
-        if config.relay_port_mappings.is_some()
-            && (ip == config.relay_ip || Some(ip) == config.advertised_ip)
-        {
-            return (ip == config.relay_ip && ports.contains(&address.port()))
-                || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
-                    && advertised_ports.contains(&address.port()));
-        }
-        if ip.is_loopback() {
-            return config.allow_loopback_peers;
-        }
-        if ip == config.relay_ip || Some(ip) == config.advertised_ip {
-            return (ip == config.relay_ip && ports.contains(&address.port()))
-                || (ip == config.advertised_ip.unwrap_or(config.relay_ip)
-                    && advertised_ports.contains(&address.port()));
-        }
-        match ip {
-            IpAddr::V4(v) => {
-                let [a, b, c, _] = v.octets();
-                !(v.is_private()
-                    || v.is_link_local()
-                    || v.is_broadcast()
-                    || v.is_documentation()
-                    || a == 0
-                    || a >= 224
-                    || (a == 100 && (64..=127).contains(&b))
-                    || (a == 198 && (b == 18 || b == 19))
-                    || (a == 192 && b == 0 && c == 0))
-            }
-            IpAddr::V6(v) => {
-                // Only global unicast, 2000::/3. That alone refuses the
-                // ranges a translator can turn into an IPv4 destination the
-                // rules above would refuse: IPv4-mapped and IPv4-compatible
-                // addresses and NAT64 64:ff9b::/96 and 64:ff9b:1::/48. It
-                // also refuses unique-local, link-local, site-local and the
-                // discard prefix. Inside 2000::/3, refuse the IETF special
-                // block 2001::/23 (Teredo and others), the documentation
-                // ranges 2001:db8::/32 and 3fff::/20, and 6to4 2002::/16,
-                // which embeds IPv4.
-                let [first, second, ..] = v.segments();
-                first & 0xe000 == 0x2000
-                    && !(first == 0x2001 && second < 0x0200)
-                    && !(first == 0x2001 && second == 0x0db8)
-                    && first != 0x2002
-                    && first & 0xfff0 != 0x3ff0
-            }
-        }
-    }
-
-    fn permission(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: [u8; 16]) {
+    ) {
         let mut peers = Vec::new();
         for (typ, value) in m.attributes().filter(|(t, _)| *t == PEER) {
             let _ = typ;
             let Some(address) = decode_address(value, &m.transaction) else {
-                self.error(client, peer, m, 400, Some(&key));
+                self.error_at(client, peer, m, 400, Some(&key), now);
                 return;
             };
             if address.is_ipv4() != self.config.relay_ip.is_ipv4() {
-                self.error(client, peer, m, 443, Some(&key));
+                self.error_at(client, peer, m, 443, Some(&key), now);
                 return;
             }
-            if !self.peer_allowed(address) {
-                self.error(client, peer, m, 403, Some(&key));
+            if !self.permission_allowed(address) {
+                self.error_at(client, peer, m, 403, Some(&key), now);
                 return;
             }
             if !peers.contains(&address.ip()) {
+                // One routing lookup for each new address. A request naming
+                // more addresses than an allocation may hold is refused below
+                // whatever they are, so it gets no further lookups.
+                if peers.len() < MAX_PEERS && self.reaches_this_host(address.ip()) {
+                    self.error_at(client, peer, m, 403, Some(&key), now);
+                    return;
+                }
                 peers.push(address.ip());
             }
         }
         if peers.is_empty() {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
-        let now = Instant::now();
         let a = self
             .allocations
             .get_mut(&client)
@@ -2294,15 +2816,16 @@ impl Server {
             .filter(|ip| !a.permissions.iter().any(|p| p.ip == **ip))
             .count();
         if a.permissions.len() + new > MAX_PEERS {
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         }
         for ip in peers {
             Self::permit(a, ip, now);
         }
-        self.send_client(
+        self.send_client_at(
             client,
             &Builder::new(PERMISSION, 2, m.transaction).finish(Some(&key)),
+            now,
         );
     }
 
@@ -2317,29 +2840,36 @@ impl Server {
         }
     }
 
-    fn channel_bind(&mut self, client: Client, peer: SocketAddr, m: &Message<'_>, key: [u8; 16]) {
+    fn channel_bind_at(
+        &mut self,
+        client: Client,
+        peer: SocketAddr,
+        m: &Message<'_>,
+        key: [u8; 16],
+        now: Instant,
+    ) {
         let Some(value) = m.attr(CHANNEL).filter(|v| v.len() == 4) else {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         };
         let number = u16::from_be_bytes([value[0], value[1]]);
         let Some(address) = m.address(PEER) else {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         };
         if !(0x4000..=0x4fff).contains(&number) {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
         if address.is_ipv4() != self.config.relay_ip.is_ipv4() {
-            self.error(client, peer, m, 443, Some(&key));
+            self.error_at(client, peer, m, 443, Some(&key), now);
             return;
         }
-        if !self.peer_allowed(address) {
-            self.error(client, peer, m, 403, Some(&key));
+        if !self.peer_allowed(address) || self.reaches_this_host(address.ip()) {
+            self.error_at(client, peer, m, 403, Some(&key), now);
             return;
         }
-        let now = Instant::now();
+        let dynamic_policy = self.config.is_dynamic_peer_policy(address.ip());
         let a = self
             .allocations
             .get_mut(&client)
@@ -2349,33 +2879,36 @@ impl Server {
         if a.channels.iter().any(|c| {
             (c.number == number || c.peer == address) && (c.number != number || c.peer != address)
         }) {
-            self.error(client, peer, m, 400, Some(&key));
+            self.error_at(client, peer, m, 400, Some(&key), now);
             return;
         }
         if (!a.channels.iter().any(|c| c.number == number) && a.channels.len() >= MAX_PEERS)
             || (!a.permissions.iter().any(|p| p.ip == address.ip())
                 && a.permissions.len() >= MAX_PEERS)
         {
-            self.error(client, peer, m, 508, Some(&key));
+            self.error_at(client, peer, m, 508, Some(&key), now);
             return;
         }
         if let Some(c) = a.channels.iter_mut().find(|c| c.number == number) {
             c.expires = now + Duration::from_secs(600);
+            c.dynamic_policy = dynamic_policy;
         } else {
             a.channels.push(Channel {
                 number,
                 peer: address,
                 expires: now + Duration::from_secs(600),
+                dynamic_policy,
             });
         }
         Self::permit(a, address.ip(), now);
-        self.send_client(
+        self.send_client_at(
             client,
             &Builder::new(CHANNEL_BIND, 2, m.transaction).finish(Some(&key)),
+            now,
         );
     }
 
-    fn send_indication(&mut self, client: Client, m: &Message<'_>) {
+    fn send_indication_at(&mut self, client: Client, m: &Message<'_>, now: Instant) {
         let (Some(peer), Some(data)) = (m.address(PEER), m.attr(DATA)) else {
             return;
         };
@@ -2384,7 +2917,6 @@ impl Server {
             self.stats.dropped_packets += 1;
             return;
         }
-        let now = Instant::now();
         let Some(a) = self.allocations.get_mut(&client).filter(|a| {
             a.expires > now
                 && self
@@ -2404,12 +2936,198 @@ impl Server {
             self.stats.dropped_packets += 1;
             return;
         }
-        let target = Self::own_local_target(&self.config, &self.own_public_to_local, peer);
+        if let Some((dst_client, dst_slot, use_advertised)) = Self::own_allocation_target(
+            &self.config,
+            &self.own_public_targets,
+            &self.own_local_targets,
+            peer,
+        ) {
+            let sender_source = if use_advertised {
+                a.advertised_address
+            } else {
+                a.bound_address
+            };
+            self.forwarded(client, data.len());
+            self.deliver_to_own_allocation(
+                dst_client,
+                dst_slot,
+                sender_source,
+                !use_advertised,
+                data,
+                now,
+            );
+            return;
+        }
+        let target = policy::own_local_target(&self.config, &self.own_public_to_local, peer);
         if a.socket.send_to(data, target).is_ok() {
             self.forwarded(client, data.len());
         } else {
             self.stats.dropped_packets += 1;
         }
+    }
+
+    fn write_data_indication_header(
+        output: &mut [u8],
+        transaction: &[u8; 12],
+        address: &[u8],
+        address_len: usize,
+        data_start: usize,
+        total_len: usize,
+        payload_len: usize,
+    ) {
+        output[..2].copy_from_slice(&message_type(DATA_METHOD, 1).to_be_bytes());
+        output[2..4].copy_from_slice(&((total_len - 20) as u16).to_be_bytes());
+        output[4..8].copy_from_slice(&COOKIE.to_be_bytes());
+        output[8..20].copy_from_slice(transaction);
+        output[20..22].copy_from_slice(&PEER.to_be_bytes());
+        output[22..24].copy_from_slice(&(address_len as u16).to_be_bytes());
+        output[24..24 + address_len].copy_from_slice(&address[..address_len]);
+        output[data_start - 4..data_start - 2].copy_from_slice(&DATA.to_be_bytes());
+        output[data_start - 2..data_start].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    }
+
+    fn own_allocation_target(
+        config: &Config,
+        own_public_targets: &HashMap<u16, (Client, usize)>,
+        own_local_targets: &HashMap<u16, (Client, usize)>,
+        peer: SocketAddr,
+    ) -> Option<(Client, usize, bool)> {
+        if let Some(public) = config.advertised_ip {
+            if public != config.relay_ip && peer.ip() == public {
+                return own_public_targets
+                    .get(&peer.port())
+                    .map(|&(client, slot)| (client, slot, true));
+            }
+        }
+        if !config.relay_ip.is_loopback() && peer.ip() == config.relay_ip {
+            return own_local_targets
+                .get(&peer.port())
+                .map(|&(client, slot)| (client, slot, false));
+        }
+        None
+    }
+
+    /// Delivers a relay-to-relay hairpin packet directly inside the server
+    /// rather than calling `send_to` on `config.relay_ip`. Point-to-point
+    /// macOS `utun` VPN interfaces route local-IP packets down the tunnel
+    /// instead of loopback.
+    fn deliver_to_own_allocation(
+        &mut self,
+        dst_client: Client,
+        dst_slot: usize,
+        raw_source: SocketAddr,
+        translate_source: bool,
+        data: &[u8],
+        now: Instant,
+    ) {
+        let Some(dst) = self.allocations.get_slot_for_mut(dst_slot, dst_client) else {
+            self.stats.dropped_packets += 1;
+            return;
+        };
+        if dst.expires <= now
+            || self
+                .config
+                .credential_authorizer
+                .as_ref()
+                .is_some_and(|allow| !allow(&dst.username))
+        {
+            return;
+        }
+        let peer = if translate_source {
+            policy::own_public_source(
+                &self.config,
+                &self.own_local_to_public,
+                &dst.permissions,
+                now,
+                raw_source,
+            )
+        } else {
+            raw_source
+        };
+        if (self.config.is_dynamic_peer_policy(peer.ip())
+            && !policy::allowed_peer(
+                &self.config,
+                &self.relay_ports,
+                &self.advertised_relay_ports,
+                peer,
+            ))
+            || !dst
+                .permissions
+                .iter()
+                .any(|p| p.ip == peer.ip() && p.expires > now)
+            || !Self::within_budget(&mut dst.bandwidth, &mut self.aggregate, data.len(), now)
+        {
+            self.stats.dropped_packets += 1;
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.hairpin_buf);
+        buf.clear();
+        if let Some(c) = dst
+            .channels
+            .iter()
+            .find(|c| c.peer == peer && c.expires > now)
+        {
+            if data.len() > u16::MAX as usize {
+                self.hairpin_buf = buf;
+                self.stats.dropped_packets += 1;
+                return;
+            }
+            let total_len = if matches!(dst_client, Client::Stream(_)) {
+                (4 + data.len() + 3) & !3
+            } else {
+                4 + data.len()
+            };
+            buf.reserve(total_len);
+            buf.extend_from_slice(&c.number.to_be_bytes());
+            buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            buf.extend_from_slice(data);
+            buf.resize(total_len, 0);
+        } else {
+            if data.len() > 65_440 {
+                self.hairpin_buf = buf;
+                self.stats.dropped_packets += 1;
+                return;
+            }
+            let transaction = self.rng.transaction();
+            let (address, address_len) = address_value(peer, &transaction);
+            let data_start = 20 + 4 + address_len + 4;
+            let total_len = (data_start + data.len() + 3) & !3;
+            buf.resize(total_len, 0);
+            Self::write_data_indication_header(
+                &mut buf,
+                &transaction,
+                &address,
+                address_len,
+                data_start,
+                total_len,
+                data.len(),
+            );
+            buf[data_start..data_start + data.len()].copy_from_slice(data);
+            buf[data_start + data.len()..total_len].fill(0);
+        }
+        match dst_client {
+            Client::Datagram(_) | Client::LocalDatagram(_) => {
+                let result = Self::send_datagram_with(
+                    dst_client,
+                    #[cfg(feature = "connected-udp")]
+                    dst.client_socket.as_ref(),
+                    &self.listener,
+                    self.local_listener.as_ref(),
+                    &buf,
+                );
+                if result.is_ok() {
+                    self.forwarded(dst_client, data.len());
+                } else {
+                    self.stats.dropped_packets += 1;
+                }
+            }
+            Client::Stream(_) => {
+                if self.send_client_packet_at(dst_client, &buf, true, now) {
+                    self.forwarded(dst_client, data.len());
+                }
+            }
+        }
+        self.hairpin_buf = buf;
     }
 
     fn flush_peer_batch(&mut self, client: Client, batch: &mut TcpReturnBatch) -> bool {
@@ -2447,6 +3165,7 @@ impl Server {
         accepted
     }
 
+    #[cfg(test)]
     fn send_peer_packet(
         &mut self,
         client: Client,
@@ -2454,9 +3173,20 @@ impl Server {
         payload_bytes: usize,
         batch: &mut TcpReturnBatch,
     ) -> bool {
+        self.send_peer_packet_at(client, bytes, payload_bytes, batch, Instant::now())
+    }
+
+    fn send_peer_packet_at(
+        &mut self,
+        client: Client,
+        bytes: &[u8],
+        payload_bytes: usize,
+        batch: &mut TcpReturnBatch,
+        now: Instant,
+    ) -> bool {
         if !batch.enabled || bytes.len() > TCP_RETURN_BATCH_BYTES {
             self.flush_peer_batch(client, batch);
-            let accepted = self.send_client_packet(client, bytes, true);
+            let accepted = self.send_client_packet_at(client, bytes, true, now);
             if accepted {
                 self.forwarded(client, payload_bytes);
             }
@@ -2471,12 +3201,12 @@ impl Server {
                     > (MAX_QUEUE - STREAM_CONTROL_RESERVE)
                         .saturating_sub(conn.output.len() - conn.written)
             }),
-            Client::Datagram(_) => false,
+            Client::Datagram(_) | Client::LocalDatagram(_) => false,
         };
         if bytes.len() > TCP_RETURN_BATCH_BYTES.saturating_sub(batch.bytes) || needs_queue_retry {
             self.flush_peer_batch(client, batch);
         }
-        let accepted = self.send_client_packet_inner(client, bytes, true, true, false);
+        let accepted = self.send_client_packet_inner_at(client, bytes, true, true, false, now);
         if accepted {
             batch.frames += 1;
             batch.bytes += bytes.len();
@@ -2498,7 +3228,7 @@ impl Server {
                 let _ = conn;
                 true
             }),
-            Client::Datagram(_) => false,
+            Client::Datagram(_) | Client::LocalDatagram(_) => false,
         };
         TcpReturnBatch::new(enabled)
     }
@@ -2520,20 +3250,27 @@ impl Server {
         true
     }
 
-    fn receive_peer(&mut self, token: Token, input: &mut [u8]) {
-        let Some(client) = self.relays.get(&token).copied() else {
-            return;
+    #[cfg(test)]
+    fn receive_peer(&mut self, token: Token, input: &mut [u8]) -> bool {
+        self.receive_peer_at(token, input, Instant::now())
+    }
+
+    fn receive_peer_at(&mut self, token: Token, input: &mut [u8], now: Instant) -> bool {
+        let Some((client, slot)) = self.relay_slot(token) else {
+            return false;
         };
         let mut dispatch = PeerReturnDispatch::new();
-        self.receive_peer_packets(client, input, &mut dispatch);
+        let yielded = self.receive_peer_packets_at(client, slot, input, &mut dispatch, now);
         // Includes WouldBlock, expiry/revocation and errors. No pending batch
         // relies on another readiness edge, timer, or datagram to be flushed.
         self.flush_peer_batch(client, &mut dispatch.batch);
         if dispatch.lent_output {
             self.swap_empty_peer_output(client);
         }
+        yielded
     }
 
+    #[cfg(test)]
     fn send_peer_return(
         &mut self,
         client: Client,
@@ -2541,10 +3278,21 @@ impl Server {
         payload_bytes: usize,
         dispatch: &mut PeerReturnDispatch,
     ) -> bool {
+        self.send_peer_return_at(client, bytes, payload_bytes, dispatch, Instant::now())
+    }
+
+    fn send_peer_return_at(
+        &mut self,
+        client: Client,
+        bytes: &[u8],
+        payload_bytes: usize,
+        dispatch: &mut PeerReturnDispatch,
+        now: Instant,
+    ) -> bool {
         if !dispatch.first_accepted {
             // No look-ahead syscall or batching state for the first eligible
             // return. A singleton uses the immediate forwarding path.
-            let accepted = self.send_client_packet_inner(client, bytes, true, false, true);
+            let accepted = self.send_client_packet_inner_at(client, bytes, true, false, true, now);
             if accepted {
                 dispatch.first_accepted = true;
                 self.forwarded(client, payload_bytes);
@@ -2559,26 +3307,20 @@ impl Server {
             dispatch.batch = self.peer_return_batch(client);
             dispatch.lent_output = dispatch.batch.enabled && self.swap_empty_peer_output(client);
         }
-        self.send_peer_packet(client, bytes, payload_bytes, &mut dispatch.batch)
+        self.send_peer_packet_at(client, bytes, payload_bytes, &mut dispatch.batch, now)
     }
 
-    fn receive_peer_packets(
+    fn receive_peer_packets_at(
         &mut self,
         client: Client,
+        slot: usize,
         input: &mut [u8],
         dispatch: &mut PeerReturnDispatch,
-    ) {
-        loop {
-            let now = Instant::now();
-            let Some(a) = self.allocations.get_mut(&client).filter(|a| {
-                a.expires > now
-                    && self
-                        .config
-                        .credential_authorizer
-                        .as_ref()
-                        .is_none_or(|allow| allow(&a.username))
-            }) else {
-                return;
+        now: Instant,
+    ) -> bool {
+        for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+            let Some(a) = self.allocations.get_slot_for_mut(slot, client) else {
+                return false;
             };
             // Receive directly after room for the largest TURN header. Return
             // packets prepend their framing without copying the media payload.
@@ -2588,26 +3330,42 @@ impl Server {
                     self.flush_peer_batch(client, &mut dispatch.batch);
                     continue;
                 }
-                Err(_) => return,
+                Err(_) => return false,
             };
-            let peer = Self::own_public_source(
+            if a.expires <= now
+                || self
+                    .config
+                    .credential_authorizer
+                    .as_ref()
+                    .is_some_and(|allow| !allow(&a.username))
+            {
+                return false;
+            }
+            let peer = policy::own_public_source(
                 &self.config,
                 &self.own_local_to_public,
                 &a.permissions,
                 now,
                 peer,
             );
-            if !a
-                .permissions
-                .iter()
-                .any(|p| p.ip == peer.ip() && p.expires > now)
+            if (self.config.is_dynamic_peer_policy(peer.ip())
+                && !policy::allowed_peer(
+                    &self.config,
+                    &self.relay_ports,
+                    &self.advertised_relay_ports,
+                    peer,
+                ))
+                || !a
+                    .permissions
+                    .iter()
+                    .any(|p| p.ip == peer.ip() && p.expires > now)
                 || !Self::within_budget(&mut a.bandwidth, &mut self.aggregate, n, now)
             {
                 self.stats.dropped_packets += 1;
                 self.flush_peer_batch(client, &mut dispatch.batch);
                 continue;
             }
-            if let Some(c) = a
+            let packet = if let Some(c) = a
                 .channels
                 .iter()
                 .find(|c| c.peer == peer && c.expires > now)
@@ -2621,10 +3379,7 @@ impl Server {
                     HEADROOM + n
                 };
                 input[HEADROOM + n..end].fill(0);
-                if !self.send_peer_return(client, &input[begin..end], n, dispatch) {
-                    self.flush_peer_batch(client, &mut dispatch.batch);
-                    continue;
-                }
+                (begin, end)
             } else {
                 // Data indications also use the reserved prefix of this buffer.
                 if n > 65_440 {
@@ -2632,31 +3387,55 @@ impl Server {
                     self.flush_peer_batch(client, &mut dispatch.batch);
                     continue;
                 }
-                let mut transaction = [0; 12];
-                if getrandom::fill(&mut transaction).is_err() {
-                    self.flush_peer_batch(client, &mut dispatch.batch);
-                    continue;
-                }
+                let transaction = self.rng.transaction();
                 let (address, address_len) = address_value(peer, &transaction);
                 let data_start = 20 + 4 + address_len + 4;
                 let len = (data_start + n + 3) & !3;
                 let begin = HEADROOM - data_start;
                 let output = &mut input[begin..begin + len];
-                output[..2].copy_from_slice(&message_type(DATA_METHOD, 1).to_be_bytes());
-                output[2..4].copy_from_slice(&((len - 20) as u16).to_be_bytes());
-                output[4..8].copy_from_slice(&COOKIE.to_be_bytes());
-                output[8..20].copy_from_slice(&transaction);
-                output[20..22].copy_from_slice(&PEER.to_be_bytes());
-                output[22..24].copy_from_slice(&(address_len as u16).to_be_bytes());
-                output[24..24 + address_len].copy_from_slice(&address[..address_len]);
-                output[data_start - 4..data_start - 2].copy_from_slice(&DATA.to_be_bytes());
-                output[data_start - 2..data_start].copy_from_slice(&(n as u16).to_be_bytes());
+                Self::write_data_indication_header(
+                    output,
+                    &transaction,
+                    &address,
+                    address_len,
+                    data_start,
+                    len,
+                    n,
+                );
                 output[data_start + n..len].fill(0);
-                if !self.send_peer_return(client, &output[..len], n, dispatch) {
-                    self.flush_peer_batch(client, &mut dispatch.batch);
-                    continue;
+                (begin, begin + len)
+            };
+            match client {
+                Client::Datagram(_) | Client::LocalDatagram(_) => {
+                    let frame = &input[packet.0..packet.1];
+                    let result = Self::send_datagram_with(
+                        client,
+                        #[cfg(feature = "connected-udp")]
+                        a.client_socket.as_ref(),
+                        &self.listener,
+                        self.local_listener.as_ref(),
+                        frame,
+                    );
+                    if result.is_ok() {
+                        self.forwarded(client, n);
+                    } else {
+                        self.stats.dropped_packets += 1;
+                    }
+                }
+                Client::Stream(_) => {
+                    if !self.send_peer_return_at(
+                        client,
+                        &input[packet.0..packet.1],
+                        n,
+                        dispatch,
+                        now,
+                    ) {
+                        self.flush_peer_batch(client, &mut dispatch.batch);
+                        continue;
+                    }
                 }
             }
         }
+        true
     }
 }

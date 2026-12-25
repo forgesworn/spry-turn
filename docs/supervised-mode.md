@@ -73,6 +73,7 @@ existing standard or private-node profile exactly as before.
 | `--bind` | Yes | The concrete local IPv4 address the listener and allocation ports bind to: not unspecified, loopback, link-local, multicast or broadcast |
 | `--public-ip` | Yes, unless `--map-ports` | The IPv4 address given to guests: public unicast, refusing private, loopback, link-local, carrier-grade NAT, documentation, benchmarking, multicast and reserved space |
 | `--listen-port` | Yes | Local TURN listener port, 1024 to 65535, shared by UDP and TCP |
+| `--local-listen-port` | No | Optional loopback-only UDP and TCP client listener (`127.0.0.1:<port>`), 1024 to 65535. For same-host clients when `--bind` routes through a tunnel such as macOS `utun`. Emits `ready.localUrls` and is never sent to guests. |
 | `--public-udp-port` | Yes, unless `--map-ports` | External UDP port of the listener, 1024 to 65535 |
 | `--public-tcp-port` | Yes, unless `--map-ports` | External TCP port of the listener, 1024 to 65535. It may differ from the UDP port. |
 | `--relay-port-map LOCAL:PUBLIC` | Yes, 1 to 64 times, unless `--map-ports` | UDP allocation port pairs, each 1024 to 65535, every local and every public port used once. No local port may be the listener port and no public port the listener's public UDP port. |
@@ -319,6 +320,12 @@ Standard output carries only single-line JSON objects, for the supervisor:
   `endpoint` is the exact `spry:` string the host stores as its pairing
   endpoint and offers in rooms; clients compare these strings whole.
   `pairing` is the pairing id for `/v1/grants` and `/v1/grants/devices`.
+  When `--local-listen-port` is set, `ready` also includes `localUrls`
+  (`["turn:127.0.0.1:<port>?transport=udp","turn:127.0.0.1:<port>?transport=tcp"]`)
+  for the host's own client when `--bind` routes through a tunnel (for example
+  macOS Proton VPN `utun`, where same-host traffic to `--bind` leaves down the
+  tunnel instead of loopback). All authentication and peer rules stay identical,
+  and guest `/v1/credentials` answers never contain `localUrls`.
 - `control` is printed when the number of connected control relays changes
   between none and some. Until the first such line, guests cannot reach the
   node.
@@ -378,6 +385,7 @@ signed-request, body, rate and seal rules of the
 | Path | Signer | Notes |
 |---|---|---|
 | `/v1/grants` | The trusted pairing key | Answer adds `node`, the standard card; `endpoint` is the `spry:` endpoint |
+| `/v1/grants/remove` | The trusted pairing key | Drops the grant and its registered keys; `{"removed":true}`, also for a grant already gone |
 | `/v1/grants/devices` | The trusted pairing key | Registration and sealing, unchanged |
 | `/v1/grants/vouch` | A confirmed key on the grant | Unchanged |
 | `/v1/credentials` | A registered or vouched key | Answer carries exactly the two `turn:` URLs above and adds `node` |
@@ -388,11 +396,31 @@ them; paths outside the control allowlist are never opened at all. Because every
 nobody redeems a grant until the pairing key registers keys on it, the host
 app's own key included. A refused answer carries no card.
 
-To stop sharing a room, the host removes every registered key with
-`/v1/grants/devices`; the sealed grant then refuses every redemption, and
-issued credentials lapse within five minutes. `/v1/grants/remove` is not a
-`spry:` control path, so the grant itself stays until it expires 30 days
-after its last renewal.
+To stop sharing a room, the host removes the grant with `/v1/grants/remove`.
+The relay withdraws all issued logins for that grant before acknowledging
+the removal. Removing a key with `/v1/grants/devices` withdraws only that
+device's logins in the room. Adding it back requires a fresh login. Other
+rooms continue. The relay checks both forwarding directions and authenticated
+requests against this live state. It cannot recall data already sent.
+Idle allocations are reclaimed on the next change scan, with a 50 ms
+fallback while the host keeps polling.
+
+Each login lasts at most five minutes and ends by the device lease deadline.
+The in-memory list holds up to 16,384 issued logins. At capacity the node
+refuses new logins with 429 after reclaiming expired entries. A full restart
+keeps the saved grants and registered keys but requires new logins. A
+port-mapping restart in the same process keeps the list.
+
+Version 0.5.3 stops new redemptions but existing logins can last up to
+five minutes. A node that predates the removal path answers 404 `{"error":"Not
+found."}` and keeps the grant until it expires 30 days after its last
+renewal. Against such a node the host can still remove every registered key
+with `/v1/grants/devices`, so the sealed grant refuses every redemption.
+
+Refusals over `spry:` carry the same `code` as over HTTP: see the
+[API reference](api.md#room-grant-paths) for `pairing-unknown`,
+`grant-other-pairing` and `grants-full`. The reply body round-trips for every
+status, so the code reaches the host.
 
 ## The `spry-standard-v1` node card
 

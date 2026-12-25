@@ -42,8 +42,6 @@ const MAX_REQUESTS: usize = 40;
 pub(crate) const MINIMUM_PORTS: usize = 4;
 /// Allocation-port refusals in a row that end the search.
 const MAX_REFUSALS: usize = 3;
-/// How often the thread looks at its clock.
-const TICK: Duration = Duration::from_millis(500);
 /// A failed renewal is tried again after this long.
 const RETRY: Duration = Duration::from_secs(30);
 /// A permanent UPnP lease has no renewal time, so it is re-added this often.
@@ -408,15 +406,13 @@ impl Session {
     }
 
     /// Keep the record in step with a grant or a renewal: one entry per
-    /// protocol and local port, written before anything else relies on it.
+    /// protocol and local port, written atomically before anything else relies on it.
     fn record(&mut self, mapping: &Mapping) -> Result<(), Error> {
         let entry = mapping.entry(unix_now());
-        self.ledger.retain(|known| {
-            !(known.protocol == entry.protocol
-                && known.gateway == entry.gateway
-                && known.internal == entry.internal)
-        })?;
-        self.ledger.record(entry)
+        let (protocol, gateway, internal) = (entry.protocol, entry.gateway, entry.internal);
+        self.ledger.upsert(entry, |known| {
+            known.protocol == protocol && known.gateway == gateway && known.internal == internal
+        })
     }
 
     fn adopt(&mut self, mapping: Mapping) -> Result<(), Reason> {
@@ -584,6 +580,24 @@ impl Session {
                 renew.min(slot.checked_at + CHECK)
             }
         })
+    }
+
+    /// How long until the earliest mapping renewal, retry or UPnP check.
+    pub(crate) fn next_wait(&self) -> Duration {
+        let now = self.now();
+        let upnp = self.mapper.method() == Some(Method::Upnp);
+        self.slots
+            .iter()
+            .map(|slot| {
+                let mut at = self.due_at(slot);
+                if upnp {
+                    at = at.min(slot.checked_at + CHECK);
+                }
+                at.saturating_duration_since(now)
+            })
+            .min()
+            .unwrap_or(CHECK)
+            .min(CHECK)
     }
 
     /// `silent` is set once the router has not answered in this round, so
@@ -904,7 +918,14 @@ fn work(plan: &Plan, stop: &Stop, updates: &UnboundedSender<Update>) {
         values: session.values(),
         info: session.info(),
     });
-    while !stop.wait(TICK) {
+    // Small margin past the earliest due slot lets mappings acquired a few
+    // milliseconds apart renew together in a single tick.
+    while !stop.wait(
+        session
+            .next_wait()
+            .saturating_add(Duration::from_millis(50))
+            .min(CHECK),
+    ) {
         let tick = session.tick();
         let restored = session.take_restored();
         if restored > 0 {

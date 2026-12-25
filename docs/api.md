@@ -1,6 +1,6 @@
 # Rust and WASM API reference
 
-Version 0.5.1. Source is authoritative; there is no published crates.io,
+Version 0.5.8. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -30,6 +30,7 @@ Source: [src/turn.rs](../src/turn.rs).
 | Field | Default and purpose |
 |---|---|
 | `listen` | `127.0.0.1:3478`, shared UDP/TCP listening address |
+| `local_listen` | `None`; optional loopback-only UDP/TCP listener (`127.0.0.1:<port>` or `[::1]:<port>`) for same-host clients when `listen` binds a tunnel or translated interface |
 | `relay_ip` | `127.0.0.1`, local bind address of UDP peer sockets |
 | `relay_port_range` | `None` for OS ephemeral ports, or `Some((first, last))` for an inclusive nonzero UDP relay range with no fallback |
 | `relay_port_mappings` | `None`; optional 1–1024 exact `RelayPortMapping` local/public UDP pairs, excluding range mode; see [mapped ports](mapped-ports.md) |
@@ -44,7 +45,7 @@ Source: [src/turn.rs](../src/turn.rs).
 | `bytes_per_second` | `67108864`, aggregate byte rate per allocation across both directions |
 | `aggregate_bytes_per_second` | `None`; `Some(rate)` (non-zero) also limits payload bytes per second across every allocation together, after the per-allocation limit |
 | `credential_authorizer` | `None`; an optional `CredentialAuthorizer` callback for live host-owned username admission. Denial refuses Allocate/Refresh and payload forwarding and removes existing allocations. The callback must be bounded, prompt and deny when its state is unavailable |
-| `tls` | `None`; with `tls`, an optional address and `Arc<rustls::ServerConfig>` |
+| `tls` | `None`; with `tls`, an optional address and `Arc<rustls::ServerConfig>`. `tls::CertificateFiles::load_renewing(certificate, key)` builds one from PEM files that serves a renewed certificate without a restart, checking the files when a connection arrives; `tls::CertificateFiles::load` returns the files as well, for a host that calls `refresh()` from its own loop |
 
 `Server::bind(config)` validates configuration and binds listeners. Realm
 must contain 1–128 bytes, relay bind IP must be concrete and numeric limits
@@ -56,7 +57,11 @@ loopback-only listener; embedding hosts must enforce the same policy.
 |---|---|
 | `Server::bind(config: Config)` | `io::Result<Server>` |
 | `server.local_addr()` | `io::Result<SocketAddr>` |
+| `server.local_client_addr()` | `io::Result<Option<SocketAddr>>`; loopback listener address when `local_listen` is configured |
 | `server.poll_once(timeout: Duration)` | `io::Result<()>`; processes readiness and expiry work |
+| `server.waker()` | `WakeHandle` (`Clone + Send + Sync`); `handle.wake()` interrupts a blocked `poll_once` call immediately |
+| `server.disable_standalone_binding()` | Declines unauthenticated standalone STUN Binding requests with 403 and no mapped address; authenticated allocations and ICE checks are unaffected |
+| `server.watch_policy_changes(changed: Arc<AtomicBool>)` | Opt in to scanning idle allocations on a policy change or a 50 ms deadline. Give each server its own flag and call `changed.store(true, Ordering::Release)` after publishing changes to the callback's shared state. The server clears the flag before each notified scan. |
 | `server.stats()` | Copy of `limits::Stats` aggregate counters |
 | `server.relay_metrics()` | Copy of `turn::RelayMetrics`: UDP/stream allocation gauges, open streams, per-transport forwarded payload bytes, forwarded/dropped packets, stream errors, separate connection/allocation capacity refusals and request refusals by budget |
 | `server.allocation_count()` | Current number of allocations |
@@ -67,6 +72,17 @@ The library starts no threads. A host must keep polling and drop `Server`
 when it wants to close listeners and allocations. `Stats` contains
 `forwarded_packets`, `forwarded_bytes` and `dropped_packets`; these are
 process-local counters, not a remote monitoring or billing API.
+
+Without a change flag, a configured authoriser keeps its original per-poll
+scan. Both modes check the live authoriser for payloads and authenticated
+requests. The flag does not itself wake a blocked poll; pair it with
+`server.waker()` (`WakeHandle::wake`) to interrupt a blocked `poll_once`
+immediately on a policy or peer update. When active allocations or
+connections exist, the relay caps its wait at the next sweep or scan
+deadline; an idle server with no live allocations or connections waits
+for the caller's full timeout. A continuously busy UDP or accept socket
+yields after 32 attempts, including rejected traffic. The next poll
+resumes outstanding work without waiting for another event.
 
 ### Private node observation
 
@@ -84,8 +100,9 @@ uses half the advertised lifetime below two minutes, giving this profile a
 
 In the private-node profile, `POST /v1/node/status` requires the existing
 paired authority and signed HTTP proof. It adds `metrics` to the legacy
-status fields. The unauthenticated `GET /v1/status` also carries a `paired`
-boolean for owner-page feedback. No participant addresses, usernames, pairing
+status fields. The keeper's unauthenticated `GET /v1/status` omits metrics.
+The ordinary service includes a `paired` boolean for owner-page feedback.
+No participant addresses, usernames, pairing
 identifiers, room identifiers or content appear.
 
 `metrics` is `null` until the relay has produced a sample. Version 1 contains
@@ -97,6 +114,12 @@ identifiers, room identifiers or content appear.
 zero on relay start; gauges describe the sample. A consumer must reject
 stale observations and reset rate calculations after an outage, epoch
 change, non-increasing elapsed time or counter decrease.
+
+The default signed body is `{"v":1,"pairing":"<pairing-id>"}`. Add
+`"metricsVersion":2` to request a sample with `metrics.v` equal to 2.
+It adds `verifiedRequestRefusals` and `unverifiedRequestRefusals`, which
+count drops under the [two request budgets](operations.md#resource-controls).
+The version selector applies only to status. The lease request is unchanged.
 
 Forwarded bytes count accepted payload in both directions, excluding
 STUN/TURN/TLS headers. Stream bytes count payload accepted into the output
@@ -150,13 +173,31 @@ Source: [crates/spry-access/src/lib.rs](../crates/spry-access/src/lib.rs).
 
 The `spry-node` service and `spry:` control channel pass these `POST`
 bodies to `Authority::handle` after the usual signed-request check, body
-limit and per-source and per-key rate limits. Every refusal is
-`{"error":"<message>"}` with the status shown.
+limit and per-source and per-key rate limits. `Authority::handle` and
+`handle_limited` return `Result<Value, Refusal>`, where
+`Refusal(status, message, code)` carries an optional code (`From<Refused>`
+converts a plain refusal). Every refusal is `{"error":"<message>"}` with the
+status shown, plus `"code"` when it has one, so a refusal with a code reads
+`{"error":"<message>","code":"<code>"}`. The `error` text is unchanged and
+deployed apps match it exactly; a client that wants to tell refusals apart
+reads `code` and treats a missing one as unknown. A node older than the codes
+sends none.
+
+| Code | Status and `error` | Raised by |
+|---|---|---|
+| `pairing-unknown` | 403 "Approval required." | `/v1/pairings/remove-self` and `/v1/grants/remove` when the signer does not hold the named pairing |
+| `pairing-unknown` | 403 "Spry is no longer paired. Pair it again." | `/v1/grants` for a pairing the signer does not hold |
+| `grant-other-pairing` | 403 "Approval required." | `/v1/grants/remove` naming a grant that belongs to another pairing |
+| `grants-full` | 429 "Spry is already helping too many calls." | `/v1/grants` for a new grant when the node holds 64 |
+
+Every other refusal, including the owner's `/v1/pairings/remove` 403, has no
+code. A grant that is already gone is not refused: `/v1/grants/remove`
+answers `{"removed":true}`.
 
 | Path | Signer | Body | Success |
 |---|---|---|---|
 | `/v1/grants` | Paired app | `{"pairing","scope"}` | `{"v":1,"endpoint","token","expiresAt"}`; one grant per pairing and scope, renewed in place |
-| `/v1/grants/remove` | Paired app | `{"pairing","grant"}` | `{"removed":true}`; drops the grant and its registered keys |
+| `/v1/grants/remove` | Paired app | `{"pairing","grant"}` | `{"removed":true}`; drops the grant and its registered keys. Also a `spry:` control path |
 | `/v1/grants/devices` | The pairing that owns the grant | `{"v":1,"pairing","grant","add":[...],"remove":[...],"seal":true,"revision":N}` | `{"v":1,"sealed":bool,"enforced":bool,"devices":N}` |
 | `/v1/grants/vouch` | A confirmed key on the grant | `{"v":1,"grant","add":[...]}` | `{"v":1,"added":N}` |
 | `/v1/credentials` | Any key, or a registered key when enforced | `{"grant"}` | TURN `urls`, `username`, `credential`, `expiresAt` (at most 5 minutes) and `accessExpiresAt` |
@@ -191,7 +232,10 @@ any `v` other than 1 (400 "Invalid request."). Keys are distinct lowercase
   entry with 403 "Call access has expired.", the same refusal as an expired
   grant, before counting it against the 32 concurrent device slots. A
   confirmed entry's lease renews to 30 days on use once fewer than 29 days
-  remain.
+  remain. Keeper-controlled and supervised relays check issued usernames
+  against live grants. They limit login expiry to the device's authorisation,
+  including a non-renewing vouch. Removing a device or its grant invalidates
+  its cached logins before the success reply.
 
 A grant is enforced when `Config::seal` is `Required`, or when it is `Auto`
 (the default) and the grant is sealed. `Off` stores registrations and

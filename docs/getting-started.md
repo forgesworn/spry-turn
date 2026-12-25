@@ -14,7 +14,7 @@ cd spry-turn
 ```
 
 Source is the portable installation path. Cargo and npm publication are
-disabled. The public v0.5.1 GitHub prerelease carries both executables
+disabled. The public v0.5.8 GitHub prerelease carries both executables
 (`spry-turn` and `spry-node`) for macOS arm64, Windows x64 (unsigned) and
 Linux x64 and arm64, the Android library, the exact source,
 `release-manifest.json` and `SHA256SUMS`; see
@@ -22,7 +22,7 @@ Linux x64 and arm64, the Android library, the exact source,
 it in an empty directory:
 
 ```sh
-gh release download v0.5.1 --repo forgesworn/spry-turn
+gh release download v0.5.8 --repo forgesworn/spry-turn
 shasum -a 256 -c SHA256SUMS
 ```
 
@@ -31,9 +31,16 @@ attestation; check one with
 `gh attestation verify <file> --repo forgesworn/spry-turn`. Releases up to
 v0.4.2 have checksums only.
 
-[Download v0.5.1](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.1).
+[Download v0.5.8](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.8).
 WASM is a source build.
-The older [v0.5.0](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.0),
+The older [v0.5.7](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.7),
+[v0.5.6](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.6),
+[v0.5.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.5),
+[v0.5.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.4),
+[v0.5.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.3),
+[v0.5.2](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.2),
+[v0.5.1](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.1),
+[v0.5.0](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.0),
 [v0.4.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.5),
 [v0.4.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.4),
 [v0.4.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.3),
@@ -48,10 +55,10 @@ ARM64 and WASM) releases retain their original archives; those do not contain
 the newer options. Existing archives and tags retain their original bytes.
 A release does not establish production or physical-device acceptance.
 
-Rust 1.85 or newer is declared; Rust 1.94.1 and 1.96 were used for the
-initial verification and native M4 measurements. Current CI checks stable
-Rust on Linux and macOS. Python 3, Node 24, OpenSSL and Chromium are test
-tools, not server runtime dependencies.
+Rust 1.87 or newer is declared; Rust 1.94.1 and 1.96 were used for the
+initial verification and native M4 measurements. Current CI uses the version
+pinned in `rust-toolchain.toml` on Linux and macOS. Python 3, Node 24,
+OpenSSL and Chromium are test tools, not server runtime dependencies.
 
 ## Build and start
 
@@ -105,8 +112,9 @@ cargo build --locked --release --features tls
 ```
 
 Provide your own PEM files and client-trusted certificate. The TLS listener
-is additional to the UDP/TCP listener. This initial server does not renew
-certificates or reload TLS files automatically.
+is additional to the UDP/TCP listener. The server does not renew
+certificates. It reads the files again when a renewal replaces them, so no
+restart is needed: see [the operator guide](operations.md#peer-policy-and-tls).
 
 ## Check the installation
 

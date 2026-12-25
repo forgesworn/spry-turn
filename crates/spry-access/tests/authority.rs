@@ -6,7 +6,7 @@ use secp256k1::{Keypair, SecretKey, schnorr};
 use serde_json::{Value, json};
 use spry_access::{
     Authority, Config, GRANT_TTL, MAX_MEMBERS, MAX_NODE_MEMBERS, MAX_PAIRING_MEMBERS, MAX_STATE,
-    MAX_VOUCHED, Refused, Seal, VOUCH_TTL, hash, hex,
+    MAX_VOUCHED, Refusal, Seal, VOUCH_TTL, hash, hex,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -531,7 +531,7 @@ fn private_http_proofs_cannot_be_replayed_to_a_node_with_the_same_local_hostname
 
 #[test]
 fn public_credentials_are_off_by_default_and_unlinkable_when_on() {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, Mac, digest::KeyInit};
     let mut authority = fixture();
     assert!(!authority.config.public);
     let body = json!({"v":1});
@@ -565,9 +565,10 @@ fn public_credentials_are_off_by_default_and_unlinkable_when_on() {
             .unwrap();
         assert!(label.len() == 24 && label.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(labels.insert(label.to_owned()));
-        let mut mac =
-            Hmac::<sha1::Sha1>::new_from_slice(b"synthetic-test-secret-not-for-deployment")
-                .unwrap();
+        let mut mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(
+            b"synthetic-test-secret-not-for-deployment",
+        )
+        .unwrap();
         mac.update(username.as_bytes());
         assert_eq!(
             issued["credential"],
@@ -731,7 +732,7 @@ fn register_as(
     seal: bool,
     revision: u64,
     now: u64,
-) -> spry_access::Result<Value> {
+) -> Result<Value, Refusal> {
     a.handle(
         "/v1/grants/devices",
         signer,
@@ -750,7 +751,7 @@ fn register(
 ) -> Value {
     register_as(a, &public(2), pairing, token, add, &[], seal, revision, now).expect("register")
 }
-fn redeem(a: &mut Authority, signer: &str, token: &str, now: u64) -> spry_access::Result<Value> {
+fn redeem(a: &mut Authority, signer: &str, token: &str, now: u64) -> Result<Value, Refusal> {
     a.handle("/v1/credentials", signer, &json!({"grant":token}), now)
 }
 fn vouch(
@@ -759,7 +760,7 @@ fn vouch(
     token: &str,
     add: &[String],
     now: u64,
-) -> spry_access::Result<Value> {
+) -> Result<Value, Refusal> {
     a.handle(
         "/v1/grants/vouch",
         signer,
@@ -767,9 +768,13 @@ fn vouch(
         now,
     )
 }
-fn refusal(result: spry_access::Result<Value>) -> (u16, &'static str) {
-    let Refused(status, message) = result.expect_err("refused");
-    (status, message)
+fn refusal(result: Result<Value, Refusal>) -> (u16, &'static str) {
+    let r = result.expect_err("refused");
+    (r.0, r.1)
+}
+fn coded(result: Result<Value, Refusal>) -> (u16, &'static str, Option<&'static str>) {
+    let r = result.expect_err("refused");
+    (r.0, r.1, r.2)
 }
 struct Scratch(std::path::PathBuf);
 impl Scratch {
@@ -2005,7 +2010,12 @@ fn a_trusted_pairing_keeps_its_id_and_grants_across_restarts_and_stands_alone() 
         &public(2).to_uppercase(),
     ] {
         assert_eq!(
-            refusal(fixture().trust_pairing(bad, NOW).map(Value::String)),
+            refusal(
+                fixture()
+                    .trust_pairing(bad, NOW)
+                    .map(Value::String)
+                    .map_err(Refusal::from)
+            ),
             (400, "Invalid pairing key.")
         );
     }
@@ -2032,4 +2042,93 @@ fn a_known_key_claim_passes_a_full_source_table_within_a_total_cap() {
     assert_eq!(a.admit_known_key_claim(&owner, NOW).unwrap_err().0, 429);
     a.admit_known_key_claim(&owner, NOW + 60)
         .expect("new window");
+}
+
+#[test]
+fn refusal_codes() {
+    const APPROVAL: &str = "Approval required.";
+    const UNPAIRED: &str = "Spry is no longer paired. Pair it again.";
+    let mut a = fixture();
+    let one = pair_with(&mut a, &public(2), NOW);
+    let two = pair_with(&mut a, &public(3), NOW);
+    let token = grant_for(&mut a, &one, &public(2), "synthetic-scope", NOW);
+    let scope = json!({"pairing":one,"scope":hash("another-scope")});
+    let removal = |pairing: &str| json!({"pairing":pairing,"grant":token});
+
+    // `remove-self` for a pairing the signer does not hold. The owner's
+    // removal keeps its plain refusal.
+    assert_eq!(
+        coded(a.handle(
+            "/v1/pairings/remove-self",
+            &public(3),
+            &json!({"id":one}),
+            NOW
+        )),
+        (403, APPROVAL, Some("pairing-unknown"))
+    );
+    assert_eq!(
+        coded(a.handle(
+            "/v1/pairings/remove-self",
+            &public(2),
+            &json!({"id":"A".repeat(43)}),
+            NOW
+        )),
+        (403, APPROVAL, Some("pairing-unknown"))
+    );
+    assert_eq!(
+        coded(a.handle("/v1/pairings/remove", &public(2), &json!({"id":one}), NOW)),
+        (403, APPROVAL, None)
+    );
+    // A grant request under a pairing the signer does not hold.
+    assert_eq!(
+        coded(a.handle("/v1/grants", &public(3), &scope, NOW)),
+        (403, UNPAIRED, Some("pairing-unknown"))
+    );
+    // Grant removal: first the pairing check, then the owner of the grant.
+    assert_eq!(
+        coded(a.handle("/v1/grants/remove", &public(4), &removal(&one), NOW)),
+        (403, APPROVAL, Some("pairing-unknown"))
+    );
+    assert_eq!(
+        coded(a.handle("/v1/grants/remove", &public(3), &removal(&one), NOW)),
+        (403, APPROVAL, Some("pairing-unknown"))
+    );
+    assert_eq!(
+        coded(a.handle("/v1/grants/remove", &public(3), &removal(&two), NOW)),
+        (403, APPROVAL, Some("grant-other-pairing"))
+    );
+    assert!(
+        redeem(&mut a, &public(2), &token, NOW).is_ok(),
+        "no refused removal touched the grant"
+    );
+    // Refusals without a code keep none.
+    assert_eq!(
+        coded(redeem(&mut a, &public(2), &"A".repeat(43), NOW)),
+        (403, "Call access has expired.", None)
+    );
+    assert_eq!(
+        coded(a.handle("/v1/nothing", &public(2), &json!({}), NOW)),
+        (404, "Not found.", None)
+    );
+    // The grant table is full: one more room is refused, a renewal is not.
+    for room in 1..64 {
+        grant_for(&mut a, &one, &public(2), &format!("scope-{room}"), NOW);
+    }
+    assert_eq!(
+        coded(a.handle("/v1/grants", &public(2), &scope, NOW)),
+        (
+            429,
+            "Spry is already helping too many calls.",
+            Some("grants-full")
+        )
+    );
+    assert!(
+        a.handle(
+            "/v1/grants",
+            &public(2),
+            &json!({"pairing":one,"scope":hash("synthetic-scope")}),
+            NOW
+        )
+        .is_ok()
+    );
 }

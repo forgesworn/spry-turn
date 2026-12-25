@@ -45,7 +45,7 @@ step below; installing software must not open or publish a service silently.
 | Relay sockets | Choose `--relay-ports FIRST:LAST`; allow inbound peer UDP on that range at the host and provider firewall, with required outbound UDP and return traffic |
 | NAT | If used, configure one-to-one address translation and preserve relay ports; `--public-ip` changes the advertised address only |
 | Certificate | Supply a currently valid chain trusted by the intended clients, with the DNS name used in their `turns:` URI covered by the certificate; keep its private key on the operator node |
-| Renewal | Arrange issuance, renewal and an operator-controlled restart; files are read at startup and active allocations are lost on restart |
+| Renewal | Arrange issuance and renewal, and replace both files together; the relay reads changed files again within seconds and needs no restart |
 | Readiness | Check authenticated Allocate, permitted bidirectional traffic and trusted TLS from an independent network, including a client with UDP blocked; a listening TCP socket is insufficient |
 | Retention | Read back process-manager, container, host, crash-dump and hosting-provider logging; lack of a payload/access-log writer in Spry does not disable these |
 
@@ -88,7 +88,7 @@ shared secret to calling clients.
 The `spry-node` standard profile starts the relay with 32 allocations, 8 per
 credential, 64 connections and 1000000 bytes per second. An operator can configure
 the first three with `SPRY_MAX_ALLOCATIONS`, `SPRY_MAX_ALLOCATIONS_PER_USER` and
-`SPRY_MAX_TCP_CONNECTIONS` (decimal integers from 1 to 512, 32 and 256 respectively; the
+`SPRY_MAX_TCP_CONNECTIONS` (decimal integers from 1 to 512, 64 and 512 respectively; the
 per-credential cap may not exceed the total), and set the rate with
 `SPRY_BYTES_PER_SECOND`. Invalid values refuse startup. The private-node
 profile does not read these settings. See
@@ -113,10 +113,15 @@ they can cause:
   before an address over its allowance can draw again.
 - Every other UDP request, which includes a client's first request to a
   relay, shares a separate budget of 2,000 a second (burst 2,000). Each
-  address, or IPv6 /64, may use at most 5 a second (burst 20) of it. A client
-  needs one such request when it first contacts the relay and then holds a
-  nonce for 10 minutes. Clients that offer TCP or TLS as well as UDP are not
-  affected by the UDP budget when they use those transports.
+  address, or IPv6 /64, may use at most 20 a second (burst 100) of it. A
+  client needs such a request each time it starts without a nonce for its
+  address, then holds the nonce for 10 minutes. A browser sends several for
+  every new TURN port it opens (one port per peer connection, per network and
+  per ICE restart): its first Allocate, retransmits, and STUN Binding
+  requests from the same port, which never carry a nonce. Renewals therefore
+  arrive in bursts, and several devices behind one
+  address share the allowance. Clients that offer TCP or TLS as well as UDP
+  are not affected by the UDP budget when they use those transports.
 
 IPv4-mapped IPv6 addresses count as IPv4, and other IPv6 addresses are
 grouped by /64. Per-address allowances live in two fixed tables of 4,096
@@ -124,11 +129,15 @@ slots each, allocated at startup: addresses that hash to the same slot share
 an allowance, and memory does not grow with the number of addresses seen.
 Requests refused by these budgets are dropped without a reply and counted by
 the library's `relay_metrics()` as `unverified_request_refusals` and
-`verified_request_refusals`; the HTTP status does not report them.
+`verified_request_refusals`. A keeper can also request
+[version 2 metrics](api.md#private-node-observation) on signed status calls.
+Public status omits these counters.
 Relayed payload, ChannelData and Send indications use none of these
 budgets. The challenge a relay sends in reply
 to a request without credentials is 88 bytes plus the realm, rounded up to a
-multiple of four, so a short realm keeps it small.
+multiple of four, so a short realm keeps it small. One address can therefore
+draw at most 20 challenges a second (burst 100), about 2 kB a second with the
+default realm, however many source ports it uses.
 
 UDP must reach the relay with client source addresses preserved, for
 example by using host networking. Behind a forwarder that rewrites every
@@ -140,7 +149,7 @@ address and so share its allowances. This applies to a UDP proxy, to some
 container runtimes' published ports, to a large shared NAT, and to clients
 behind a TCP or SNI proxy, which all appear as the proxy's address. In
 particular, all new UDP clients behind one such address share the
-per-address allowance for requests without a nonce: 5 a second, burst 20.
+per-address allowance for requests without a nonce: 20 a second, burst 100.
 Clients that already hold a nonce are not held to it.
 
 A TCP/TLS connection without an allocation is closed after 15 seconds, and
@@ -158,6 +167,14 @@ one source.
 
 The allocation limit does not reserve memory or raise the process's file
 descriptor limit. Authentication and stream setup also consume resources.
+Connections allocate application input and output buffers when data arrives.
+An idle connection still needs socket and connection state, plus TLS state
+where applicable.
+
+Each busy UDP listener, connected client socket, allocation socket or
+accept queue yields after 32 attempts. Rejected traffic also uses this
+allowance. The relay resumes unfinished work on the next poll so quiet
+clients and expiry checks can progress during a sustained burst.
 
 TCP/TLS input is parsed between reads: a burst of valid frames can exceed
 the 128 KiB input limit in total without requiring a larger queue. Each
@@ -192,8 +209,9 @@ runner's descriptor limit applies only to its own child processes.
 
 Private, loopback, link-local and multicast peers are blocked by default.
 An IPv6 instance relays only to global unicast addresses (`2000::/3`), and
-within that refuses `2001::/23` (including Teredo), the documentation ranges
-`2001:db8::/32` and `3fff::/20`, and 6to4 `2002::/16`. This also refuses IPv4-mapped and IPv4-compatible
+within that refuses `2001::/23` (including Teredo), the documentation range
+`2001:db8::/32`, 6to4 `2002::/16`, and `3ff0::/12`, which holds the
+documentation range `3fff::/20` and has no other assignment. This also refuses IPv4-mapped and IPv4-compatible
 addresses and the NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, which a
 translator would turn into IPv4 destinations. A network-specific NAT64 prefix
 inside an operator's own global range cannot be recognised: do not give an
@@ -204,10 +222,33 @@ Do not relax peer restrictions to work around a reachability problem.
 Two allocations on the same relay reach each other by their advertised
 addresses without the router: see [Mapped ports](mapped-ports.md).
 
+A host with several public addresses, which is ordinary with IPv6, has
+addresses that are neither its relay address nor in a refused range. A peer
+there would let a client with valid credentials reach the host's own UDP
+services from a local source address. CreatePermission and ChannelBind
+therefore refuse, with 403, any public address the host would deliver to
+itself. The relay asks the system's routing table once for each new address
+in such a request and sends nothing to do so. If the lookup itself cannot be
+made, for instance because the process has no descriptor left, the address is
+refused. The relay and advertised addresses are not looked up: they stay
+reachable on live allocations' ports only. There is no option to turn this
+off. The check sees the host the relay
+runs on: a relay in a container with its own network namespace does not see
+the addresses of the machine around it.
+
 TLS requires `--features tls`, an explicit listener and operator-provided
 PEM certificate/key files. Use a certificate trusted by the intended
-clients. There is no automatic renewal or file reload; replacement needs
-an operator-managed restart, which loses active state. Local browser tests
+clients. The relay does not renew a certificate, but it serves a renewed one
+without a restart: `spry-turn serve` compares both files' size and
+modification time every five seconds and reads them again when either has
+changed, and the embedded relay of `spry-node` does the same when a
+connection arrives. Connections that start afterwards get the new
+certificate; open ones and their allocations are untouched. Files that are
+missing, unreadable or do not match each other are refused, the previous
+certificate stays in use, and `spry-turn serve` says so once on stderr. Replace
+the two files together, for example by writing new files and renaming them
+into place, so that the relay is not left waiting between one file and the
+other. Local browser tests
 bypass trust for their generated certificate and do not qualify public PKI.
 
 TLS protects client-to-relay transport. It does not turn arbitrary forwarded
@@ -219,6 +260,12 @@ The CLI runs in the foreground and emits startup/errors to stderr. It has
 no daemonisation, HTTP health endpoint, admin UI, per-client access log or
 recording feature. An embedding host can read aggregate `Server::stats()`
 and `allocation_count()`; no remote metrics exporter is included.
+
+`spry-turn serve --stats-interval SECONDS` (1 to 86,400, off by default)
+writes one line to stderr at that interval: `spry-turn stats ` followed by a
+JSON object holding the counters of `relay_metrics()`. They are totals and
+gauges for the whole relay. The line contains no address, username, peer or
+payload, and nothing is written between intervals.
 
 Use the operator's process supervision and restrictive environment/file
 permissions. Stop a local instance with Ctrl-C. Restart closes existing

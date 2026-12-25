@@ -17,6 +17,18 @@ impl Drop for Service {
     }
 }
 
+/// Held from reserving ports until the service has bound them, so no other
+/// thread reserves the same ones in between. Every other test that starts a
+/// process holds it while it does: until the new process has loaded, it has a
+/// copy of each open socket, and a port released meanwhile is still in use.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn starting() -> std::sync::MutexGuard<'static, ()> {
+    STARTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Fixtures start children with a cleared environment so nothing from the
 /// developer's shell reaches them. Windows cannot initialise sockets or its
 /// random source without `SystemRoot`, so that one variable is kept there.
@@ -48,9 +60,19 @@ fn request(address: SocketAddr, method: &str, path: &str, auth: Option<&str>) ->
 fn standalone_host_uses_owner_signatures_without_an_archipelago_installation() {
     let signing = Keypair::from_secret_key(&SecretKey::from_secret_bytes([1; 32]).unwrap());
     let public = hex(&signing.x_only_public_key().0.to_byte_array());
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
+    let starting = starting();
+    // Below the usual ephemeral ranges, so no parallel connection can be given
+    // the port between this release and the service's bind.
+    let address = (0..64)
+        .find_map(|_| {
+            let mut random = [0; 2];
+            getrandom::fill(&mut random).unwrap();
+            let port = 28_000 + u16::from_be_bytes(random) % 4_000;
+            TcpListener::bind(("127.0.0.1", port)).ok()
+        })
+        .expect("a free loopback port")
+        .local_addr()
+        .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_spry-node"))
         .env_clear()
         .envs(crate::platform_environment())
@@ -83,6 +105,7 @@ fn standalone_host_uses_owner_signatures_without_an_archipelago_installation() {
         assert!(Instant::now() < deadline, "service did not listen");
         std::thread::sleep(Duration::from_millis(10));
     }
+    drop(starting);
     let index = request(address, "GET", "/", None);
     assert!(index.starts_with("HTTP/1.1 200"));
     assert!(index.contains("YOUR SPRY RELAY"));
@@ -152,12 +175,13 @@ fn refused_setup(extra: &[(&str, &str)]) -> String {
     for (name, value) in extra {
         command.env(name, value);
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let starting = starting();
+    let mut child = command.spawn().unwrap();
+    drop(starting);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -268,16 +292,19 @@ mod profiles {
             {
                 // The service and its real relay child have one owned group.
                 let group = format!("-{}", self.child.id());
+                let starting = crate::starting();
                 let _ = Command::new("/bin/kill")
                     .args(["-TERM", "--", &group])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
+                drop(starting);
                 let until = Instant::now() + Duration::from_secs(2);
                 while self.child.try_wait().ok().flatten().is_none() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 if self.child.try_wait().ok().flatten().is_none() {
+                    let _starting = crate::starting();
                     let _ = Command::new("/bin/kill")
                         .args(["-KILL", "--", &group])
                         .stdout(Stdio::null())
@@ -341,21 +368,13 @@ mod profiles {
         binary
     }
 
-    /// Held from reserving a profile's ports until its service reports ready.
-    /// Tests run on parallel threads; without it one thread could release its
-    /// reservation to spawn a service while another reserves the same ports,
-    /// and the service then fails to bind ("Address already in use").
-    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     impl Profile {
         fn start(block_turn: bool, private: bool) -> Self {
             Self::start_with_proxy(block_turn, private, false)
         }
 
         fn start_with_proxy(block_turn: bool, private: bool, shared_proxy: bool) -> Self {
-            let _starting = STARTING
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let starting = crate::starting();
             let binary = real_relay();
             // Stay outside normal host ephemeral ranges, reserve every socket
             // together, and never share fixed ports with another test process.
@@ -453,6 +472,9 @@ mod profiles {
                 shared_proxy,
                 _blocked_turn: blocked,
             };
+            // Declared after the profile so a failure below releases it before
+            // the profile's own clean-up takes it.
+            let _starting = starting;
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut last_status = None;
             loop {

@@ -289,9 +289,12 @@ pub unsafe extern "C" fn spry_relay_next_line(
             if needed > capacity {
                 return false;
             }
-            // SAFETY: `buffer` has `capacity` writable bytes and the line
-            // fits; the two cannot overlap, the line being the library's.
-            unsafe { ptr::copy_nonoverlapping(line.as_ptr(), buffer, needed) };
+            if needed > 0 {
+                // SAFETY: `buffer` has `capacity` writable bytes, `needed <= capacity`
+                // and `needed > 0` implies `capacity > 0` so `buffer` is non-null;
+                // the two cannot overlap, the line being the library's.
+                unsafe { ptr::copy_nonoverlapping(line.as_ptr(), buffer, needed) };
+            }
             true
         });
         let (code, written) = match next {
@@ -355,4 +358,22 @@ pub unsafe extern "C" fn spry_relay_free(relay: *mut SpryRelay) -> i32 {
         // and, by contract, nothing else uses it now or later.
         unsafe { *Box::from_raw(relay) }.free()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_line_with_null_buffer_and_empty_line_avoids_null_copy() {
+        let relay = SpryRelay::start(vec![], vec![]).unwrap();
+        relay.lines.lock().push_front(String::new());
+        let mut length = usize::MAX;
+        // SAFETY: `relay` is a live handle and `length` is writable; `buffer`
+        // may be null when `capacity` is 0.
+        let code = unsafe { spry_relay_next_line(&*relay, 0, ptr::null_mut(), 0, &mut length) };
+        assert_eq!(code, SPRY_RELAY_OK);
+        assert_eq!(length, 0);
+        assert_eq!(relay.free(), SPRY_RELAY_OK);
+    }
 }

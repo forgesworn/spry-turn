@@ -16,6 +16,32 @@ fn bind_server(config: Config) -> Server {
     Server::bind(config).unwrap()
 }
 
+/// Holds a loopback UDP port that a test's relay will bind once it is dropped.
+/// Ports the kernel picks for a port-0 bind are the wrong choice here: every
+/// parallel test draws from them, so one can be taken in the gap before the
+/// relay binds. These stay below the usual ephemeral ranges, and a counter
+/// keeps two tests in this process from holding the same one.
+fn reserve_relay_port() -> (std::net::UdpSocket, u16) {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..64 {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let offset = std::process::id().wrapping_mul(64).wrapping_add(step) % 4_000;
+        let port = 28_000 + u16::try_from(offset).unwrap();
+        if let Ok(socket) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            return (socket, port);
+        }
+    }
+    panic!("no free loopback port below the ephemeral range");
+}
+
+/// Keeps other tests from starting a child process, which would briefly hold
+/// a port this test closes and binds again.
+fn no_child_starting() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::STARTING_CHILD
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn drive_until(server: &mut Server, ready: impl Fn(&Server) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while !ready(server) && Instant::now() < deadline {
@@ -27,6 +53,153 @@ fn drive_until(server: &mut Server, ready: impl Fn(&Server) -> bool) {
 fn accept_stream(server: &mut Server) {
     let connections = server.connections.len();
     drive_until(server, |server| server.connections.len() > connections);
+}
+
+// A successful send can still be waiting for loopback dispatch on macOS.
+// Give the queued burst a trip through the interface before forcing a poll
+// with no readiness edge. Keep the marker off the socket under test.
+fn finish_loopback_burst() {
+    let marker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    marker
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let address = marker.local_addr().unwrap();
+    marker.send_to(&[1], address).unwrap();
+    assert_eq!(marker.recv_from(&mut [0; 1]).unwrap(), (1, address));
+}
+
+#[test]
+fn idle_connections_allocate_no_application_buffers() {
+    let (server, _clients, tokens) = batch_output_fixture(8);
+    for token in tokens {
+        let conn = &server.connections[&token];
+        assert_eq!(conn.input.capacity() + conn.output.capacity(), 0);
+    }
+}
+
+#[test]
+fn listener_yields_to_a_quiet_stream_and_resumes_without_a_readiness_edge() {
+    let (mut server, mut streams, tokens) = batch_output_fixture(1);
+    let quiet = &mut streams[0];
+    quiet.set_nonblocking(false).unwrap();
+    quiet
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let request = Builder::new(BINDING, 0, [8; 12]).finish(None);
+    quiet.write_all(&request).unwrap();
+    wait_for_queued(&server, tokens[0], request.len());
+    server.queue_stream(tokens[0]);
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.connect(server.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    // Charge even discarded datagrams. Leave the only valid one for turn two.
+    for _ in 0..SOCKET_ATTEMPTS_PER_TURN {
+        client.send(&[0]).unwrap();
+    }
+    client.send(&request).unwrap();
+    finish_loopback_burst();
+    server
+        .poll
+        .registry()
+        .deregister(&mut server.listener)
+        .unwrap();
+    server.pending_io.insert(UDP);
+    let before = Instant::now();
+    server.sweep_at = before;
+    server.poll_once(Duration::ZERO).unwrap();
+    binding_response(quiet, [8; 12]);
+    assert!(server.sweep_at > before);
+    assert!(server.pending_io.contains(&UDP));
+    server.poll_once(Duration::ZERO).unwrap();
+    assert!(server.pending_io.is_empty());
+    let mut response = [0; 256];
+    let n = client.recv(&mut response).unwrap();
+    assert_eq!(Message::parse(&response[..n]).unwrap().transaction, [8; 12]);
+}
+
+#[test]
+fn watched_policy_skips_idle_scans_but_observes_changes_expiry_and_live_packets() {
+    use std::sync::atomic::AtomicUsize;
+    let (mut server, _streams, tokens) = batch_output_fixture(1);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let datagram = Client::Datagram(udp.local_addr().unwrap());
+    let stream = Client::Stream(tokens[0]);
+    batch_output_relay(&mut server, datagram, peer.local_addr().unwrap());
+    batch_output_relay(&mut server, stream, peer.local_addr().unwrap());
+    server.allocations.get_mut(&stream).unwrap().username = "other".into();
+    let count = Arc::new(AtomicUsize::new(0));
+    let allowed = Arc::new(AtomicBool::new(true));
+    let calls = count.clone();
+    let gate = allowed.clone();
+    server.config.credential_authorizer = Some(Arc::new(move |name| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        name == "other" || gate.load(Ordering::Acquire)
+    }));
+    let changed = Arc::new(AtomicBool::new(false));
+    server.watch_policy_changes(changed.clone());
+    server.poll_once(Duration::ZERO).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    server.policy_at = Instant::now() + Duration::from_secs(60);
+    for _ in 0..100 {
+        server.poll_once(Duration::ZERO).unwrap();
+        let metrics = server.relay_metrics();
+        assert_eq!(
+            (metrics.udp_allocations, metrics.stream_allocations),
+            (1, 1)
+        );
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    // Withhold notification to check that the data path is never cached.
+    allowed.store(false, Ordering::Release);
+    server.receive(datagram, udp.local_addr().unwrap(), &[0x40, 0, 0, 1, 7]);
+    assert_eq!(server.stats().forwarded_packets, 0);
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    changed.store(true, Ordering::Release);
+    server.poll_once(Duration::ZERO).unwrap();
+    assert_eq!(server.relay_metrics().udp_allocations, 0);
+    assert_eq!(server.relay_metrics().stream_allocations, 1);
+    assert!(!changed.load(Ordering::Acquire));
+    server.config.credential_authorizer = Some(Arc::new(|_| false));
+    server.policy_at = Instant::now();
+    server.poll_once(Duration::ZERO).unwrap();
+    assert!(server.connections.is_empty());
+    assert_eq!(server.relay_metrics().stream_allocations, 0);
+}
+
+#[test]
+fn waker_interrupts_idle_poll_and_idle_server_does_not_spin_on_policy_timer() {
+    use std::sync::atomic::AtomicUsize;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.credential_authorizer = Some(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        true
+    }));
+    let mut server = bind_server(config);
+    server.watch_policy_changes(Arc::new(AtomicBool::new(false)));
+    let waker = server.waker();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        waker.wake().unwrap();
+    });
+    let began = Instant::now();
+    server.poll_once(Duration::from_secs(10)).unwrap();
+    let elapsed = began.elapsed();
+    trigger.join().unwrap();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "waker did not interrupt blocked poll: {elapsed:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "idle poll with no allocations should not invoke credential authorizer"
+    );
 }
 
 fn wait_for_queued(server: &Server, token: Token, bytes: usize) {
@@ -56,6 +229,34 @@ fn binding_response(client: &mut std::net::TcpStream, transaction: [u8; 12]) {
     assert_eq!(response.transaction, transaction);
 }
 
+#[test]
+fn private_turn_declines_standalone_binding_without_a_mapped_address() {
+    let (mut server, _, _) = batch_output_fixture(0);
+    server.disable_standalone_binding();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let target = server.local_addr().unwrap();
+    for (method, class, code) in [(BINDING, 4, 3), (ALLOCATE, 4, 1)] {
+        let transaction = [code; 12];
+        let mut request = Builder::new(method, 0, transaction);
+        if method == ALLOCATE {
+            request.attr(TRANSPORT, &[17, 0, 0, 0]);
+        }
+        socket.send_to(&request.finish(None), target).unwrap();
+        drive_until(&mut server, |_| socket.peek_from(&mut [0; 512]).is_ok());
+        let mut bytes = [0; 512];
+        let (size, source) = socket.recv_from(&mut bytes).unwrap();
+        assert_eq!(source, target);
+        let reply = Message::parse(&bytes[..size]).unwrap();
+        assert_eq!((reply.method, reply.class), (method, 3));
+        assert_eq!(reply.transaction, transaction);
+        assert_eq!(reply.attr(ERROR).unwrap()[..4], [0, 0, class, code]);
+        assert!(reply.attr(MAPPED).is_none());
+        assert!(reply.attr(0x0001).is_none());
+        assert!(server.allocations.is_empty());
+    }
+}
+
 fn batch_output_fixture(count: usize) -> (Server, Vec<std::net::TcpStream>, Vec<Token>) {
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
@@ -82,7 +283,6 @@ fn batch_output_fixture(count: usize) -> (Server, Vec<std::net::TcpStream>, Vec<
     (server, clients, tokens)
 }
 
-#[cfg(all(feature = "connected-udp", unix))]
 fn batch_output_relay(
     server: &mut Server,
     client: Client,
@@ -101,7 +301,7 @@ fn batch_output_relay(
     let expires = Instant::now() + Duration::from_secs(60);
     // Generated authorised state isolates storage ownership from auth.
     // Direct receive_peer calls do not need a registered relay readiness edge.
-    server.allocations.insert(
+    server.insert_allocation(
         client,
         Allocation {
             socket,
@@ -121,6 +321,7 @@ fn batch_output_relay(
                 number: 0x4000,
                 peer,
                 expires,
+                dynamic_policy: true,
             }],
             bandwidth: Bucket::new(64 * 1024 * 1024, 128 * 1024 * 1024, Instant::now()),
             requests: Bucket::new(
@@ -131,6 +332,42 @@ fn batch_output_relay(
         },
     );
     (token, address)
+}
+
+#[test]
+fn a_yielding_peer_flushes_each_turn_and_resumes_without_an_edge() {
+    let (mut server, mut clients, tokens) = batch_output_fixture(1);
+    let key = Client::Stream(tokens[0]);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (token, address) = batch_output_relay(&mut server, key, peer.local_addr().unwrap());
+    let stream = &mut clients[0];
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    for i in 0..=SOCKET_ATTEMPTS_PER_TURN {
+        peer.send_to(&[i as u8; 4], address).unwrap();
+    }
+    finish_loopback_burst();
+    server.pending_io.insert(token);
+    for (start, end) in [
+        (0, SOCKET_ATTEMPTS_PER_TURN),
+        (SOCKET_ATTEMPTS_PER_TURN, SOCKET_ATTEMPTS_PER_TURN + 1),
+    ] {
+        server.poll_once(Duration::ZERO).unwrap();
+        assert_eq!(server.stats().forwarded_packets, end as u64);
+        assert_eq!(server.pending_io.contains(&token), start == 0);
+        for i in start..end {
+            let mut frame = [0; 8];
+            stream.read_exact(&mut frame).unwrap();
+            assert_eq!(frame[..4], [0x40, 0, 0, 4]);
+            assert_eq!(frame[4..], [i as u8; 4]);
+        }
+    }
+    server.pending_io.insert(token);
+    server.remove_allocation(key);
+    server.poll_once(Duration::ZERO).unwrap();
+    assert!(server.pending_io.is_empty());
 }
 
 #[test]
@@ -614,11 +851,14 @@ fn batch_output_excludes_udp_and_tls() {
                 None
             }
         }
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(NoCertificate));
-        server.connections.get_mut(&tokens[0]).unwrap().tls =
-            Some(rustls::ServerConnection::new(Arc::new(config)).unwrap());
+        server.connections.get_mut(&tokens[0]).unwrap().tls = Some(Box::new(
+            rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+        ));
         assert!(!server.peer_return_batch(key).enabled);
     }
     server.close(tokens[0]);
@@ -960,11 +1200,14 @@ fn tls_control_reads_consume_budget_without_plaintext_or_false_eof() {
     let mut client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
     accept_stream(&mut server);
     let token = *server.connections.keys().next().unwrap();
-    let tls = rustls::ServerConfig::builder()
+    let tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(NoCertificate));
-    server.connections.get_mut(&token).unwrap().tls =
-        Some(rustls::ServerConnection::new(Arc::new(tls)).unwrap());
+    server.connections.get_mut(&token).unwrap().tls = Some(Box::new(
+        rustls::ServerConnection::new(Arc::new(tls)).unwrap(),
+    ));
     // A TLS handshake-record fragment produces no application plaintext.
     client.write_all(&[22]).unwrap();
     wait_for_queued(&server, token, 1);
@@ -1040,6 +1283,9 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
         "[req]\ndistinguished_name=dn\n[dn]\nCN=localhost\n",
     )
     .unwrap();
+    let starting = crate::STARTING_CHILD
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut generating = CertificateProcess(
         Command::new("openssl")
             .args([
@@ -1068,6 +1314,7 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
             .spawn()
             .unwrap(),
     );
+    drop(starting);
     let generation_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = generating.0.try_wait().unwrap() {
@@ -1088,11 +1335,15 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
     let key = PrivateKeyDer::from_pem_file(private_key).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificates[0].clone()).unwrap();
-    let tls_server = rustls::ServerConfig::builder()
+    let tls_server = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .unwrap();
-    let tls_client = rustls::ClientConfig::builder()
+    let tls_client = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut client_tls = rustls::ClientConnection::new(
@@ -1154,12 +1405,20 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
     let tail = vec![0x79; 512];
     let conn = server.connections.get_mut(&token).unwrap();
     assert!(!conn.writable_interest, "handshake output already drained");
+    conn.tls
+        .as_mut()
+        .unwrap()
+        .set_buffer_limit(Some(prefix.len()));
+    conn.queue(&prefix).unwrap();
+    assert_eq!(conn.output.capacity(), 0, "TLS accepted the whole frame");
     let tls = conn.tls.as_mut().unwrap();
-    tls.set_buffer_limit(Some(prefix.len()));
-    assert_eq!(tls.writer().write(&prefix).unwrap(), prefix.len());
     assert!(tls.wants_write());
     assert_eq!(tls.writer().write(b"not accepted").unwrap(), 0);
     conn.queue(&tail).unwrap();
+    assert_eq!(
+        conn.output, tail,
+        "a blocked TLS writer must retain the tail"
+    );
     conn.update_interest(server.poll.registry(), token, true)
         .unwrap();
     assert!(conn.writable_interest);
@@ -1206,7 +1465,18 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
         "no new client plaintext was supplied"
     );
 
-    let expected = [prefix, tail].concat();
+    // A partial write leaves only the suffix in the application queue. The
+    // next frame must follow that suffix even after TLS capacity reopens.
+    let partial = vec![0x82; 1536];
+    let next = vec![0x23; 64];
+    let conn = server.connections.get_mut(&token).unwrap();
+    conn.queue(&partial).unwrap();
+    assert_eq!(conn.output, partial[prefix.len()..]);
+    conn.tls.as_mut().unwrap().set_buffer_limit(Some(MAX_QUEUE));
+    conn.queue(&next).unwrap();
+    assert_eq!(conn.output, [&partial[prefix.len()..], &next].concat());
+    assert!(!conn.flush().unwrap());
+    let expected = [prefix, tail, partial, next].concat();
     let mut received = Vec::new();
     let mut buffer = [0; 4096];
     let receive_deadline = Instant::now() + Duration::from_secs(5);
@@ -1262,7 +1532,7 @@ fn two_allocations(
         let address = relay_socket.local_addr().unwrap();
         let token = server.relays.reserve(key);
         let expires = Instant::now() + Duration::from_secs(60);
-        server.allocations.insert(
+        server.insert_allocation(
             key,
             Allocation {
                 socket: relay_socket,
@@ -1295,9 +1565,9 @@ fn two_allocations(
 
 #[test]
 fn new_allocations_reclaim_expired_capacity_before_the_periodic_sweep() {
+    let _ports = no_child_starting();
     for resource in ["node", "user", "port"] {
-        let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = reserved.local_addr().unwrap().port();
+        let (reserved, port) = reserve_relay_port();
         let mut config = Config::local(vec![1; 32]);
         config.listen.set_port(0);
         if resource == "node" {
@@ -1358,9 +1628,9 @@ fn new_allocations_reclaim_expired_capacity_before_the_periodic_sweep() {
 
 #[test]
 fn authenticated_capacity_refusals_have_distinct_aggregate_counters() {
+    let _ports = no_child_starting();
     for resource in ["node", "user", "port"] {
-        let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = reserved.local_addr().unwrap().port();
+        let (reserved, port) = reserve_relay_port();
         let mut config = Config::local(vec![1; 32]);
         config.listen.set_port(0);
         if resource == "node" {
@@ -1453,6 +1723,7 @@ fn invalid_allocation_lifetime_caps_are_refused_before_binding() {
 
 #[test]
 fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
+    let _ports = no_child_starting();
     for wildcard in [false, true] {
         let mut config = Config::local(vec![1; 32]);
         config.listen = if wildcard { "0.0.0.0:0" } else { "127.0.0.1:0" }
@@ -1461,7 +1732,12 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
         config.advertised_ip = Some("203.0.113.7".parse().unwrap());
         config.max_allocations = 1;
         config.max_allocation_lifetime = 60;
+        // One port for the first allocation and its replacement, so the
+        // second proves that teardown released it.
+        let (reserved, relay_port) = reserve_relay_port();
+        config.relay_port_range = Some((relay_port, relay_port));
         let mut server = bind_server(config);
+        drop(reserved);
         let endpoint = SocketAddr::new(
             "127.0.0.1".parse().unwrap(),
             server.local_addr().unwrap().port(),
@@ -1530,11 +1806,10 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
         };
         server.receive(identity, address, &request(ALLOCATE, 60));
         answer(&mut server, "initial", ALLOCATE, 2, Some(60), None);
-        // Let the kernel choose the first allocation's port without a
-        // reserve/drop/rebind gap, then require its reuse after teardown.
-        let relay_port = server.allocations[&identity].bound_address.port();
-        server.config.relay_port_range = Some((relay_port, relay_port));
-        server.next_relay_port = relay_port;
+        assert_eq!(
+            server.allocations[&identity].bound_address.port(),
+            relay_port
+        );
         #[cfg(all(feature = "connected-udp", unix))]
         assert_eq!(
             server.allocations[&identity].client_socket.is_some(),
@@ -1562,8 +1837,8 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
 
 #[test]
 fn short_allocation_leases_refresh_and_free_an_orphaned_stream_port() {
-    let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = reserved.local_addr().unwrap().port();
+    let _ports = no_child_starting();
+    let (reserved, port) = reserve_relay_port();
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
     config.relay_port_range = Some((port, port));
@@ -1757,7 +2032,7 @@ fn a_live_credential_policy_removes_only_the_revoked_allocation() {
     server.poll_once(Duration::ZERO).unwrap();
     assert_eq!(server.allocation_count(), 1);
     assert_eq!(
-        server.allocations.values().next().unwrap().username,
+        server.allocations.iter().next().unwrap().1.username,
         "aggregate-fixture-1"
     );
 }
@@ -1914,7 +2189,7 @@ fn relay_overload_preserves_stream_and_resumes_both_framing_paths() {
         let expires = Instant::now() + Duration::from_secs(60);
         // Generated authorised state isolates overload from the separately
         // tested authentication path; both actual UDP framing branches run.
-        server.allocations.insert(
+        server.insert_allocation(
             key,
             Allocation {
                 socket: relay_socket,
@@ -1934,6 +2209,7 @@ fn relay_overload_preserves_stream_and_resumes_both_framing_paths() {
                         number,
                         peer: peer_address,
                         expires,
+                        dynamic_policy: true,
                     })
                     .into_iter()
                     .collect(),
@@ -2145,7 +2421,7 @@ fn recovered_relay_packet(channel: Option<u16>) {
     let address = relay_socket.local_addr().unwrap();
     let relay_token = server.relays.reserve(key);
     let expires = Instant::now() + Duration::from_secs(60);
-    server.allocations.insert(
+    server.insert_allocation(
         key,
         Allocation {
             socket: relay_socket,
@@ -2165,6 +2441,7 @@ fn recovered_relay_packet(channel: Option<u16>) {
                     number,
                     peer: peer_address,
                     expires,
+                    dynamic_policy: true,
                 })
                 .into_iter()
                 .collect(),
@@ -2513,14 +2790,14 @@ fn mapped_loopback_endpoints_require_the_explicit_test_opt_in() {
     let public = HashSet::from([51000]);
     for endpoint in ["127.0.0.1:41000", "127.0.0.2:51000"] {
         let endpoint = endpoint.parse().unwrap();
-        assert!(!Server::allowed_peer(&config, &local, &public, endpoint));
+        assert!(!policy::allowed_peer(&config, &local, &public, endpoint));
         config.allow_loopback_peers = true;
-        assert!(Server::allowed_peer(&config, &local, &public, endpoint));
+        assert!(policy::allowed_peer(&config, &local, &public, endpoint));
         config.allow_loopback_peers = false;
     }
     config.allow_loopback_peers = true;
     for endpoint in ["127.0.0.1:51000", "127.0.0.2:41000"] {
-        assert!(!Server::allowed_peer(
+        assert!(!policy::allowed_peer(
             &config,
             &local,
             &public,
@@ -2542,13 +2819,13 @@ fn mapped_own_addresses_require_matching_live_endpoint_pairs() {
     let local = HashSet::from([41000]);
     let public = HashSet::from([51000]);
     for endpoint in ["127.0.0.1:41000", "203.0.113.7:51000"] {
-        assert!(Server::allowed_peer(
+        assert!(policy::allowed_peer(
             &config,
             &local,
             &public,
             endpoint.parse().unwrap()
         ));
-        assert!(!Server::allowed_peer(
+        assert!(!policy::allowed_peer(
             &config,
             &HashSet::new(),
             &HashSet::new(),
@@ -2561,7 +2838,7 @@ fn mapped_own_addresses_require_matching_live_endpoint_pairs() {
         "127.0.0.1:22",
         "203.0.113.7:22",
     ] {
-        assert!(!Server::allowed_peer(
+        assert!(!policy::allowed_peer(
             &config,
             &local,
             &public,
@@ -2609,14 +2886,14 @@ fn local_bridge_domain_excludes_host_services_and_other_networks() {
     .into();
     let ports = HashSet::from([49160]);
     for peer in ["127.64.1.2:49160", "127.127.255.255:49191"] {
-        assert!(Server::allowed_peer(
+        assert!(policy::allowed_peer(
             &config,
             &ports,
             &ports,
             peer.parse().unwrap()
         ));
     }
-    assert!(Server::allowed_peer(
+    assert!(policy::allowed_peer(
         &config,
         &ports,
         &ports,
@@ -2636,7 +2913,7 @@ fn local_bridge_domain_excludes_host_services_and_other_networks() {
         "[::ffff:127.64.1.2]:49160",
     ] {
         assert!(
-            !Server::allowed_peer(&config, &ports, &ports, peer.parse().unwrap()),
+            !policy::allowed_peer(&config, &ports, &ports, peer.parse().unwrap()),
             "{peer}"
         );
     }
@@ -2669,7 +2946,7 @@ fn own_public_addresses_stay_on_the_host_both_ways() {
     let public_to_local = HashMap::from([(51000, 41000)]);
     let local_to_public = HashMap::from([(41000, 51000)]);
     let target = |config: &Config, peer: &str| {
-        Server::own_local_target(config, &public_to_local, peer.parse().unwrap())
+        policy::own_local_target(config, &public_to_local, peer.parse().unwrap())
     };
     assert_eq!(
         target(&config, "203.0.113.7:51000"),
@@ -2689,7 +2966,7 @@ fn own_public_addresses_stay_on_the_host_both_ways() {
         expires: now + Duration::from_secs(60),
     }];
     let source = |permissions: &[Permission], from: &str| {
-        Server::own_public_source(
+        policy::own_public_source(
             &config,
             &local_to_public,
             permissions,
@@ -2729,32 +3006,32 @@ fn own_address_is_limited_to_live_relay_ports() {
     let mut config = Config::local(vec![1; 32]);
     config.relay_ip = "203.0.113.1".parse().unwrap();
     let mut ports = HashSet::from([50000]);
-    assert!(Server::allowed_peer(
+    assert!(policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "203.0.113.1:50000".parse().unwrap()
     ));
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "203.0.113.1:22".parse().unwrap()
     ));
     ports.clear();
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "203.0.113.1:50000".parse().unwrap()
     ));
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
         "10.0.0.1:50000".parse().unwrap()
     ));
-    assert!(!Server::allowed_peer(
+    assert!(!policy::allowed_peer(
         &config,
         &ports,
         &ports,
@@ -2901,7 +3178,7 @@ fn ipv6_peers_are_global_unicast_without_embedded_or_translated_ipv4() {
     let none = HashSet::new();
     let allowed = |peer: &str| {
         let address = SocketAddr::new(peer.parse().unwrap(), 3478);
-        Server::allowed_peer(&config, &none, &none, address)
+        policy::allowed_peer(&config, &none, &none, address)
     };
     for peer in [
         "2606:4700::1111",
@@ -2941,6 +3218,91 @@ fn ipv6_peers_are_global_unicast_without_embedded_or_translated_ipv4() {
     ] {
         assert!(!allowed(peer), "{peer} ({why}) must be refused");
     }
+}
+
+#[test]
+fn create_permission_accepts_port_zero_for_valid_peers_while_targets_still_require_a_port() {
+    let mut config = Config::local(vec![1; 32]);
+    let none = HashSet::new();
+    let live = HashSet::from([41000]);
+
+    // External IPv4/IPv6 peers admit port 0 for CreatePermission, never for Send/ChannelBind.
+    for addr in ["100.128.0.7:0", "8.8.8.8:0"] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        assert!(policy::allowed_permission(&config, &none, &none, addr));
+        assert!(!policy::allowed_peer(&config, &none, &none, addr));
+    }
+    let mut v6 = Config::local(vec![1; 32]);
+    v6.relay_ip = "2a00:1450:4009::1".parse().unwrap();
+    let v6_peer: SocketAddr = "[2606:4700::1111]:0".parse().unwrap();
+    assert!(policy::allowed_permission(&v6, &none, &none, v6_peer));
+    assert!(!policy::allowed_peer(&v6, &none, &none, v6_peer));
+
+    // Private, loopback (without opt-in), multicast, and unowned own-IP stay refused even at port 0.
+    for addr in ["10.0.0.1:0", "127.0.0.1:0", "224.0.0.1:0", "0.0.0.0:0"] {
+        assert!(!policy::allowed_permission(
+            &config,
+            &none,
+            &none,
+            addr.parse().unwrap()
+        ));
+    }
+
+    // Own public IP allows port 0 only while a live allocation port exists, and non-zero still
+    // requires exact port ownership.
+    config.relay_ip = "203.0.113.1".parse().unwrap();
+    assert!(!policy::allowed_permission(
+        &config,
+        &none,
+        &none,
+        "203.0.113.1:0".parse().unwrap()
+    ));
+    assert!(policy::allowed_permission(
+        &config,
+        &live,
+        &none,
+        "203.0.113.1:0".parse().unwrap()
+    ));
+    assert!(!policy::allowed_permission(
+        &config,
+        &live,
+        &none,
+        "203.0.113.1:22".parse().unwrap()
+    ));
+
+    // Mapped loopback own-IP enforces the same boundary.
+    let mut mapped = Config::local(vec![1; 32]);
+    mapped.advertised_ip = Some("127.0.0.2".parse().unwrap());
+    mapped.allow_loopback_peers = true;
+    mapped.relay_port_mappings = Some(vec![RelayPortMapping {
+        local_port: 41000,
+        advertised_port: 51000,
+    }]);
+    let pub_live = HashSet::from([51000]);
+    assert!(!policy::allowed_permission(
+        &mapped,
+        &none,
+        &none,
+        "127.0.0.1:0".parse().unwrap()
+    ));
+    assert!(policy::allowed_permission(
+        &mapped,
+        &live,
+        &pub_live,
+        "127.0.0.1:0".parse().unwrap()
+    ));
+    assert!(policy::allowed_permission(
+        &mapped,
+        &live,
+        &pub_live,
+        "127.0.0.2:0".parse().unwrap()
+    ));
+    assert!(!policy::allowed_permission(
+        &mapped,
+        &live,
+        &pub_live,
+        "127.0.0.1:22".parse().unwrap()
+    ));
 }
 
 /// An unauthenticated flood may spend the budget every source shares, but
@@ -3028,6 +3390,8 @@ fn an_allocated_client_keeps_control_requests_when_the_shared_budget_is_spent() 
     assert_eq!(reply(&mut server, &client, 100), None);
 }
 
+/// Keep the table small: each connection is two descriptors here, and macOS
+/// gives a process 256 for all the tests running at once.
 fn source_cap_server(max_connections: usize) -> Server {
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
@@ -3080,13 +3444,13 @@ fn allocation_fixture(server: &Server) -> Allocation {
 
 #[test]
 fn one_source_is_limited_to_half_the_connection_table_without_allocations() {
-    let mut server = source_cap_server(64);
-    let mut clients = open_streams(&mut server, 32);
+    let mut server = source_cap_server(16);
+    let mut clients = open_streams(&mut server, 8);
     let refused = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
     drive_until(&mut server, |server| {
         server.relay_metrics().refused_streams == 1
     });
-    assert_eq!(server.connections.len(), 32, "the 33rd was not admitted");
+    assert_eq!(server.connections.len(), 8, "the ninth was not admitted");
     let mut refused = refused;
     refused
         .set_read_timeout(Some(Duration::from_millis(500)))
@@ -3094,22 +3458,22 @@ fn one_source_is_limited_to_half_the_connection_table_without_allocations() {
     assert_eq!(refused.read(&mut [0u8; 1]).unwrap(), 0);
     // Closing one connection releases its share.
     drop(clients.pop());
-    drive_until(&mut server, |server| server.connections.len() == 31);
+    drive_until(&mut server, |server| server.connections.len() == 7);
     clients.push(std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap());
     accept_stream(&mut server);
-    assert_eq!(server.connections.len(), 32);
+    assert_eq!(server.connections.len(), 8);
     assert_eq!(server.relay_metrics().refused_streams, 1);
 }
 
 #[test]
 fn a_second_source_connects_while_the_first_is_at_its_cap() {
-    let mut server = source_cap_server(64);
-    let _first = open_streams(&mut server, 32);
+    let mut server = source_cap_server(16);
+    let _first = open_streams(&mut server, 8);
     relabel_sources(&mut server, "192.0.2.10".parse().unwrap());
     assert!(server.source_at_unauthenticated_cap("192.0.2.10".parse().unwrap()));
     assert!(!server.source_at_unauthenticated_cap("192.0.2.11".parse().unwrap()));
     let second = open_streams(&mut server, 1);
-    assert_eq!(server.connections.len(), 33);
+    assert_eq!(server.connections.len(), 9);
     assert_eq!(server.relay_metrics().refused_streams, 0);
     drop(second);
 }
@@ -3135,8 +3499,8 @@ fn ipv6_sources_share_a_cap_by_prefix_and_mapped_addresses_count_as_ipv4() {
 
 #[test]
 fn a_connection_with_an_allocation_stops_counting_and_counts_again_without_one() {
-    let mut server = source_cap_server(64);
-    let _clients = open_streams(&mut server, 32);
+    let mut server = source_cap_server(16);
+    let _clients = open_streams(&mut server, 8);
     let source: IpAddr = "127.0.0.1".parse().unwrap();
     assert!(server.source_at_unauthenticated_cap(source));
     let token = *server.connections.keys().next().unwrap();
@@ -3226,12 +3590,224 @@ fn one_unconfirmed_source_is_held_to_its_allowance() {
     picker.avoid(&server, repeat);
     let newcomer = picker.next(&server);
     assert!(admitted(&mut server, &newcomer, &request, t0, unix));
-    // The allowance refills at 5 a second: one more request after 200 ms.
+    // The allowance refills at its per-second rate: after 200 ms, a fifth of
+    // that many more requests (four at 20 a second).
     let later = t0 + Duration::from_millis(200);
     let again = (0..100)
         .filter(|_| admitted(&mut server, repeat, &request, later, unix))
         .count();
-    assert_eq!(again, 1);
+    assert_eq!(again as u64, UNVERIFIED_SOURCE_PER_SECOND / 5);
+}
+
+/// Pins the shipped allowance by value. Every other test goes through the
+/// constants, so a later change would otherwise pass silently. The values bound
+/// what one address (IPv6: one /64) can have reflected at a spoofed victim:
+/// 20 challenges a second, burst 100, each 88 bytes plus the realm (100 with
+/// the default realm, so about 2 kB a second sustained and 10 kB at once).
+/// The relay-wide unverified budget is unchanged.
+#[test]
+fn the_unverified_source_allowance_is_pinned() {
+    assert_eq!(
+        (UNVERIFIED_SOURCE_PER_SECOND, UNVERIFIED_SOURCE_BURST),
+        (20, 100)
+    );
+    assert_eq!(
+        (UNVERIFIED_REQUESTS_PER_SECOND, UNVERIFIED_REQUEST_BURST),
+        (2000, 2000)
+    );
+}
+
+/// The whole receive path: requests past a source's burst are dropped without
+/// a reply, so the challenges one address draws are bounded by its burst plus
+/// what the allowance refills while the test runs.
+#[test]
+fn one_unconfirmed_address_draws_a_bounded_number_of_challenges() {
+    let mut server = budget_server();
+    // Replies go to a real loopback socket; the source the relay classifies
+    // is a synthetic address that is not on loopback.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let real = Client::Datagram(socket.local_addr().unwrap());
+    let peer: SocketAddr = "203.0.113.50:40000".parse().unwrap();
+    let sent = UNVERIFIED_SOURCE_BURST + 50;
+    let started = Instant::now();
+    for transaction in 0..sent {
+        server.receive(real, peer, &request(transaction as u8, None));
+    }
+    let mut challenges = 0u64;
+    let mut reply = [0; 2048];
+    while let Ok((length, _)) = socket.recv_from(&mut reply) {
+        let message = Message::parse(&reply[..length]).unwrap();
+        assert_eq!((message.method, message.class), (ALLOCATE, 3));
+        assert_eq!(length, 100);
+        challenges += 1;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let most = UNVERIFIED_SOURCE_BURST + (elapsed * UNVERIFIED_SOURCE_PER_SECOND as f64) as u64 + 1;
+    assert!(
+        challenges >= UNVERIFIED_SOURCE_BURST,
+        "{challenges} challenges for a burst of {UNVERIFIED_SOURCE_BURST}"
+    );
+    assert!(
+        challenges <= most,
+        "{challenges} challenges, more than the allowance gives in {elapsed:.3} s ({most})"
+    );
+}
+
+/// A cluster of renewals from devices behind one address, in virtual time.
+/// Each new TURN port sends a first Allocate without a nonce, then retries
+/// with the nonce the challenge carried.
+#[test]
+fn a_renewal_burst_behind_one_address_is_admitted() {
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let realm = server.config.realm.clone();
+    let ip = "203.0.113.40";
+    let ip_addr: IpAddr = ip.parse().unwrap();
+    let port = |index: u64| format!("{ip}:{}", 40_000 + index);
+    // Seven devices renewing in step, 12 first requests each at most.
+    let cluster = 84u64;
+    assert!(cluster <= UNVERIFIED_SOURCE_BURST);
+    for index in 0..cluster {
+        assert!(
+            admitted(
+                &mut server,
+                &port(index),
+                &request(index as u8, None),
+                t0,
+                unix
+            ),
+            "first request {index}"
+        );
+    }
+    // The retries carry the nonce and take the verified lane.
+    let nonce = server.nonces.issue(unix, ip_addr, &realm);
+    for index in 0..cluster {
+        assert!(
+            admitted(
+                &mut server,
+                &port(index),
+                &request(index as u8, Some(&nonce)),
+                t0,
+                unix
+            ),
+            "retry {index}"
+        );
+    }
+    // The next renewal, 240 s on, is admitted in full.
+    let (t1, unix1) = (t0 + Duration::from_secs(240), unix + 240);
+    for index in 0..cluster {
+        assert!(
+            admitted(
+                &mut server,
+                &port(index),
+                &request(index as u8, None),
+                t1,
+                unix1
+            ),
+            "second cluster {index}"
+        );
+    }
+    assert_eq!(server.relay_metrics().unverified_request_refusals, 0);
+}
+
+/// Past the burst, the excess waits for the client's retransmits and is
+/// admitted as the allowance refills.
+#[test]
+fn an_overrun_past_the_burst_clears_on_retransmits() {
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let port = |index: u64| format!("203.0.113.41:{}", 40_000 + index);
+    let over = 12u64;
+    let mut waiting: Vec<u64> = (0..UNVERIFIED_SOURCE_BURST + over)
+        .filter(|index| {
+            !admitted(
+                &mut server,
+                &port(*index),
+                &request(*index as u8, None),
+                t0,
+                unix,
+            )
+        })
+        .collect();
+    assert_eq!(waiting.len() as u64, over);
+    // Retransmits at +250 ms and +750 ms. The allowance has refilled a
+    // quarter of its rate by the first and half of it more by the second.
+    let mut retransmit = |waiting: &mut Vec<u64>, after_ms: u64| {
+        let at = t0 + Duration::from_millis(after_ms);
+        waiting.retain(|index| {
+            !admitted(
+                &mut server,
+                &port(*index),
+                &request(*index as u8, None),
+                at,
+                unix,
+            )
+        });
+    };
+    retransmit(&mut waiting, 250);
+    assert_eq!(
+        waiting.len() as u64,
+        over - UNVERIFIED_SOURCE_PER_SECOND / 4
+    );
+    retransmit(&mut waiting, 750);
+    assert!(waiting.is_empty(), "{waiting:?} still refused");
+}
+
+/// Ports do not buy a second allowance: one address on many ports is one
+/// source, which a design that exempted a new port's first request would not
+/// preserve.
+#[test]
+fn many_ports_from_one_address_share_one_allowance() {
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let plain = request(1, None);
+    let taken = (0..1_000u64)
+        .filter(|port| {
+            admitted(
+                &mut server,
+                &format!("203.0.113.42:{}", 40_000 + port),
+                &plain,
+                t0,
+                unix,
+            )
+        })
+        .count();
+    assert_eq!(taken as u64, UNVERIFIED_SOURCE_BURST);
+}
+
+/// Sources each within their allowance still cannot take more than the shared
+/// unverified budget holds: once its burst is spent, a second of fresh
+/// sources at full rate is admitted only as far as the budget refills.
+#[test]
+fn many_sources_cannot_take_more_than_the_shared_budget_refills() {
+    const _: () = assert!(UNVERIFIED_REQUEST_BURST.is_multiple_of(UNVERIFIED_SOURCE_BURST));
+    let mut server = budget_server();
+    let (t0, unix) = (Instant::now(), unix_time());
+    let plain = request(1, None);
+    let mut picker = SourcePicker::new();
+    for _ in 0..UNVERIFIED_REQUEST_BURST / UNVERIFIED_SOURCE_BURST {
+        let source = picker.next(&server);
+        for _ in 0..UNVERIFIED_SOURCE_BURST {
+            assert!(admitted(&mut server, &source, &plain, t0, unix));
+        }
+    }
+    let newcomer = picker.next(&server);
+    assert!(!admitted(&mut server, &newcomer, &plain, t0, unix));
+    // 200 fresh sources, each far inside its own allowance, over one second.
+    let fresh: Vec<String> = (0..200).map(|_| picker.next(&server)).collect();
+    let mut taken = 0;
+    for tick in 1..=10u64 {
+        let now = t0 + Duration::from_millis(100 * tick);
+        for source in &fresh {
+            for _ in 0..10 {
+                taken += u64::from(admitted(&mut server, source, &plain, now, unix));
+            }
+        }
+    }
+    assert_eq!(taken, UNVERIFIED_REQUESTS_PER_SECOND);
 }
 
 #[test]
@@ -3246,7 +3822,11 @@ fn a_nonce_holder_is_admitted_when_the_unconfirmed_budget_is_spent() {
     for fixed in [holder, other, other_value] {
         picker.avoid(&server, fixed);
     }
-    // Enough distinct sources to spend the whole unconfirmed budget.
+    // Enough distinct sources to spend the whole unconfirmed budget. The
+    // budget must divide exactly by one source's burst, or the last source
+    // would be refused part-way and the loop below would fail for a reason
+    // that has nothing to do with nonce holders.
+    const _: () = assert!(UNVERIFIED_REQUEST_BURST.is_multiple_of(UNVERIFIED_SOURCE_BURST));
     let plain = request(1, None);
     let sources = UNVERIFIED_REQUEST_BURST / UNVERIFIED_SOURCE_BURST;
     for _ in 0..sources {
@@ -3515,8 +4095,9 @@ fn refusals_are_counted_per_lane() {
     assert_eq!(server.relay_metrics().unverified_request_refusals, 0);
     assert_eq!(server.relay_metrics().verified_request_refusals, 0);
     let plain = request(1, None);
-    // 25 requests from one unverified source: 20 admitted, 5 refused.
-    for _ in 0..25 {
+    // The burst plus 5 requests from one unverified source: the burst is
+    // admitted and 5 are refused.
+    for _ in 0..UNVERIFIED_SOURCE_BURST + 5 {
         admitted(&mut server, "203.0.113.5:40000", &plain, t0, unix);
     }
     let metrics = server.relay_metrics();
@@ -3654,6 +4235,1111 @@ fn a_challenge_nonce_verifies_the_address_it_was_sent_to() {
         challenge(&mut server, peer, &request(6, Some(&altered))),
         None
     );
+}
+
+#[test]
+fn connection_slots_invalidate_stale_tokens_across_reuse() {
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.max_connections = 2;
+    let mut server = bind_server(config);
+
+    let first = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    accept_stream(&mut server);
+    let old_token = *server.connections.keys().next().unwrap();
+    assert_eq!(old_token.0 & 3, 3);
+    assert!(server.connections.contains_key(&old_token));
+
+    drop(first);
+    server.close(old_token);
+    assert!(!server.connections.contains_key(&old_token));
+
+    let _second = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    accept_stream(&mut server);
+    let new_token = *server.connections.keys().next().unwrap();
+    assert_ne!(new_token, old_token);
+    assert_eq!(
+        ConnectionSlots::index(new_token),
+        ConnectionSlots::index(old_token)
+    );
+    assert!(server.connections.get(&old_token).is_none());
+    assert!(server.connections.remove(&old_token).is_none());
+    server.stream(old_token, &mut [0; MAX_PACKET + HEADROOM]);
+    assert_eq!(server.connections.len(), 1);
+}
+
+#[test]
+fn transaction_rng_produces_distinct_nonzero_data_indication_ids() {
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.allow_loopback_peers = true;
+    let mut server = bind_server(config);
+
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let key = Client::Datagram(client.local_addr().unwrap());
+    let relay_socket = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let relay_addr = relay_socket.local_addr().unwrap();
+    #[cfg(feature = "direct-index")]
+    let relay_token = server.relays.reserve(key);
+    #[cfg(not(feature = "direct-index"))]
+    let relay_token = {
+        let token = server.token();
+        server.relays.insert(token, key);
+        token
+    };
+    let expires = Instant::now() + Duration::from_secs(60);
+    server.insert_allocation(
+        key,
+        Allocation {
+            socket: relay_socket,
+            #[cfg(feature = "connected-udp")]
+            client_socket: None,
+            token: relay_token,
+            bound_address: relay_addr,
+            advertised_address: relay_addr,
+            username: "rng-fixture".into(),
+            transaction: [1; 12],
+            expires,
+            permissions: vec![Permission {
+                ip: peer.local_addr().unwrap().ip(),
+                expires,
+            }],
+            channels: Vec::new(),
+            bandwidth: Bucket::new(64 * 1024 * 1024, 128 * 1024 * 1024, Instant::now()),
+            requests: Bucket::new(
+                ALLOCATION_REQUESTS_PER_SECOND,
+                ALLOCATION_REQUEST_BURST,
+                Instant::now(),
+            ),
+        },
+    );
+
+    let mut ids = Vec::new();
+    let mut scratch = vec![0; MAX_PACKET + HEADROOM];
+    for seq in 0..4u8 {
+        peer.send_to(&[seq; 16], relay_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut peek = [0; 16];
+        loop {
+            match server.allocations[&key].socket.peek_from(&mut peek) {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("peek_from failed: {e}"),
+            }
+        }
+        server.receive_peer(relay_token, &mut scratch);
+        let mut reply = [0; 256];
+        let (n, _) = client.recv_from(&mut reply).unwrap();
+        let message = Message::parse(&reply[..n]).unwrap();
+        assert_eq!((message.method, message.class), (DATA_METHOD, 1));
+        assert_ne!(message.transaction, [0; 12]);
+        assert!(!ids.contains(&message.transaction));
+        ids.push(message.transaction);
+    }
+}
+
+#[test]
+fn aligned_stream_channel_round_trip_keeps_zero_connection_buffer_growth() {
+    let (mut server, mut clients, tokens) = batch_output_fixture(1);
+    let token = tokens[0];
+    let key = Client::Stream(token);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let (relay_token, _) = batch_output_relay(&mut server, key, peer_addr);
+    server
+        .poll
+        .registry()
+        .register(
+            &mut server.allocations.get_mut(&key).unwrap().socket,
+            relay_token,
+            Interest::READABLE,
+        )
+        .unwrap();
+    server.connections.get_mut(&token).unwrap().allocation = server.allocations.slot_of(&key);
+
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&0x4000u16.to_be_bytes());
+    frame.extend_from_slice(&12u16.to_be_bytes());
+    frame.extend_from_slice(b"aligned-ping");
+    clients[0].set_nonblocking(false).unwrap();
+    clients[0]
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    clients[0].write_all(&frame).unwrap();
+
+    let mut peer_buf = [0u8; 64];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll_once(Duration::from_millis(5)).unwrap();
+        match peer.recv_from(&mut peer_buf) {
+            Ok((n, from)) => {
+                assert_eq!(&peer_buf[..n], b"aligned-ping");
+                peer.send_to(b"aligned-pong", from).unwrap();
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "peer never received ping");
+            }
+            Err(e) => panic!("peer recv failed: {e}"),
+        }
+    }
+
+    let mut reply = [0u8; 16];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll_once(Duration::from_millis(5)).unwrap();
+        match clients[0].read_exact(&mut reply) {
+            Ok(()) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "client never received pong");
+            }
+            Err(e) => panic!("client read failed: {e}"),
+        }
+    }
+    assert_eq!(
+        wire::channel(&reply),
+        Some((0x4000, b"aligned-pong".as_slice()))
+    );
+    let conn = &server.connections[&token];
+    assert_eq!(conn.input.capacity(), 0);
+    assert_eq!(conn.output.capacity(), 0);
+    assert!(server.is_relay(relay_token));
+}
+
+#[test]
+fn own_allocation_hairpin_delivers_in_process_across_udp_and_tcp_with_policy_and_budgets() {
+    let _ports = no_child_starting();
+    let (reserved, local_ports): (Vec<_>, Vec<_>) = (0..2).map(|_| reserve_relay_port()).unzip();
+    drop(reserved);
+    let public_ip: IpAddr = "203.0.113.7".parse().unwrap();
+    let mut config = Config::local(vec![1; 32]);
+    config.listen.set_port(0);
+    config.advertised_ip = Some(public_ip);
+    config.allow_loopback_peers = false;
+    config.aggregate_bytes_per_second = Some(100_000);
+    config.relay_port_mappings = Some(vec![
+        RelayPortMapping {
+            local_port: local_ports[0],
+            advertised_port: 51_000,
+        },
+        RelayPortMapping {
+            local_port: local_ports[1],
+            advertised_port: 51_001,
+        },
+    ]);
+    let mut server = bind_server(config);
+    let endpoint = server.local_addr().unwrap();
+
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    udp.connect(endpoint).unwrap();
+    let mut tcp = std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    accept_stream(&mut server);
+
+    let username = format!("{}:hairpin-fixture", unix_time() + 300);
+    let key = auth::key(
+        &username,
+        &server.config.realm,
+        &auth::credential(&server.config.secret, &username),
+    );
+    let realm = server.config.realm.clone();
+    let nonce_a = server
+        .nonces
+        .issue(unix_time(), udp.local_addr().unwrap().ip(), &realm);
+    let nonce_b = server
+        .nonces
+        .issue(unix_time(), tcp.local_addr().unwrap().ip(), &realm);
+
+    let signed = |method, tx: [u8; 12], nonce: &str, attrs: &[(u16, Vec<u8>)]| {
+        let mut b = Builder::new(method, 0, tx);
+        b.attr(USERNAME, username.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (k, v) in attrs {
+            b.attr(*k, v);
+        }
+        b.finish(Some(&key))
+    };
+
+    let udp_recv = |server: &mut Server| {
+        drive_until(server, |_| udp.peek(&mut [0u8; 1024]).is_ok());
+        let mut buf = [0u8; 1024];
+        let n = udp.recv(&mut buf).unwrap();
+        buf[..n].to_vec()
+    };
+    let tcp_recv = |server: &mut Server, tcp: &mut std::net::TcpStream| {
+        drive_until(server, |_| tcp.peek(&mut [0u8; 4]).unwrap_or(0) == 4);
+        let mut header = [0u8; 4];
+        tcp.read_exact(&mut header).unwrap();
+        let total = if header[0] >> 6 == 1 {
+            4 + ((u16::from_be_bytes([header[2], header[3]]) as usize + 3) & !3)
+        } else {
+            20 + u16::from_be_bytes([header[2], header[3]]) as usize
+        };
+        let mut buf = vec![0u8; total];
+        buf[..4].copy_from_slice(&header);
+        while let Err(e) = tcp.read_exact(&mut buf[4..]) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            server.poll_once(Duration::from_millis(5)).unwrap();
+        }
+        buf
+    };
+
+    udp.send(&signed(
+        ALLOCATE,
+        [1; 12],
+        &nonce_a,
+        &[(TRANSPORT, vec![17, 0, 0, 0])],
+    ))
+    .unwrap();
+    let alloc_a = udp_recv(&mut server);
+    let m_a = Message::parse(&alloc_a).unwrap();
+    assert_eq!((m_a.method, m_a.class), (ALLOCATE, 2));
+    let rel_a = m_a.address(RELAYED).unwrap();
+
+    tcp.write_all(&signed(
+        ALLOCATE,
+        [2; 12],
+        &nonce_b,
+        &[(TRANSPORT, vec![17, 0, 0, 0])],
+    ))
+    .unwrap();
+    let alloc_b = tcp_recv(&mut server, &mut tcp);
+    let m_b = Message::parse(&alloc_b).unwrap();
+    assert_eq!((m_b.method, m_b.class), (ALLOCATE, 2));
+    let rel_b = m_b.address(RELAYED).unwrap();
+    assert_ne!(rel_a, rel_b);
+
+    // Deregister both relay UDP sockets from poll so only in-process hairpinning can deliver.
+    for client_key in server
+        .allocations
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+    {
+        server
+            .poll
+            .registry()
+            .deregister(&mut server.allocations.get_mut(&client_key).unwrap().socket)
+            .unwrap();
+    }
+
+    // Permit public_ip on Client A only; Client B lacks permission so inbound hairpin must drop.
+    let (pa_bytes, pa_len) = address_value(rel_b, &[3; 12]);
+    udp.send(&signed(
+        PERMISSION,
+        [3; 12],
+        &nonce_a,
+        &[(PEER, pa_bytes[..pa_len].to_vec())],
+    ))
+    .unwrap();
+    assert_eq!(Message::parse(&udp_recv(&mut server)).unwrap().class, 2);
+
+    let mut ind = Builder::new(SEND, 1, [4; 12]);
+    ind.address(PEER, rel_b).attr(DATA, b"no-perm");
+    udp.send(&ind.finish(None)).unwrap();
+    drive_until(&mut server, |s| s.stats().dropped_packets == 1);
+    assert_eq!(server.stats().forwarded_packets, 1);
+
+    // Permit public_ip on Client B and verify bidirectional Send/Data indications.
+    let (pb_bytes, pb_len) = address_value(rel_a, &[5; 12]);
+    tcp.write_all(&signed(
+        PERMISSION,
+        [5; 12],
+        &nonce_b,
+        &[(PEER, pb_bytes[..pb_len].to_vec())],
+    ))
+    .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp))
+            .unwrap()
+            .class,
+        2
+    );
+
+    let mut ind_ab = Builder::new(SEND, 1, [6; 12]);
+    ind_ab
+        .address(PEER, rel_b)
+        .attr(DATA, b"hairpin-ind-a-to-b");
+    udp.send(&ind_ab.finish(None)).unwrap();
+    let got_b = tcp_recv(&mut server, &mut tcp);
+    let m_ind_b = Message::parse(&got_b).unwrap();
+    assert_eq!((m_ind_b.method, m_ind_b.class), (DATA_METHOD, 1));
+    assert_eq!(m_ind_b.address(PEER), Some(rel_a));
+    assert_eq!(m_ind_b.attr(DATA), Some(b"hairpin-ind-a-to-b".as_slice()));
+
+    let mut ind_ba = Builder::new(SEND, 1, [7; 12]);
+    ind_ba
+        .address(PEER, rel_a)
+        .attr(DATA, b"hairpin-ind-b-to-a");
+    tcp.write_all(&ind_ba.finish(None)).unwrap();
+    let got_a = udp_recv(&mut server);
+    let m_ind_a = Message::parse(&got_a).unwrap();
+    assert_eq!((m_ind_a.method, m_ind_a.class), (DATA_METHOD, 1));
+    assert_eq!(m_ind_a.address(PEER), Some(rel_b));
+    assert_eq!(m_ind_a.attr(DATA), Some(b"hairpin-ind-b-to-a".as_slice()));
+
+    // Bind channels both ways and exchange ChannelData frames across UDP <-> TCP.
+    let (ca_peer, ca_len) = address_value(rel_b, &[8; 12]);
+    udp.send(&signed(
+        CHANNEL_BIND,
+        [8; 12],
+        &nonce_a,
+        &[
+            (CHANNEL, vec![0x40, 0x00, 0, 0]),
+            (PEER, ca_peer[..ca_len].to_vec()),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(Message::parse(&udp_recv(&mut server)).unwrap().class, 2);
+
+    let (cb_peer, cb_len) = address_value(rel_a, &[9; 12]);
+    tcp.write_all(&signed(
+        CHANNEL_BIND,
+        [9; 12],
+        &nonce_b,
+        &[
+            (CHANNEL, vec![0x40, 0x01, 0, 0]),
+            (PEER, cb_peer[..cb_len].to_vec()),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp))
+            .unwrap()
+            .class,
+        2
+    );
+
+    let mut ch_ab = Vec::new();
+    ch_ab.extend_from_slice(&0x4000u16.to_be_bytes());
+    ch_ab.extend_from_slice(&(17u16).to_be_bytes());
+    ch_ab.extend_from_slice(b"hairpin-ch-a-to-b");
+    udp.send(&ch_ab).unwrap();
+    let r_b = tcp_recv(&mut server, &mut tcp);
+    assert_eq!(
+        wire::channel(&r_b),
+        Some((0x4001, b"hairpin-ch-a-to-b".as_slice()))
+    );
+
+    let mut ch_ba = Vec::new();
+    ch_ba.extend_from_slice(&0x4001u16.to_be_bytes());
+    ch_ba.extend_from_slice(&(17u16).to_be_bytes());
+    ch_ba.extend_from_slice(b"hairpin-ch-b-to-a");
+    ch_ba.resize((ch_ba.len() + 3) & !3, 0);
+    tcp.write_all(&ch_ba).unwrap();
+    let r_a = udp_recv(&mut server);
+    assert_eq!(
+        wire::channel(&r_a),
+        Some((0x4000, b"hairpin-ch-b-to-a".as_slice()))
+    );
+
+    let metrics = server.relay_metrics();
+    assert_eq!(metrics.dropped_packets, 1);
+    assert_eq!(metrics.forwarded_packets, 9);
+    assert!(metrics.udp_forwarded_bytes > 0 && metrics.stream_forwarded_bytes > 0);
+
+    // Deallocate B and confirm subsequent hairpin from A is dropped, never hitting a stale slot.
+    tcp.write_all(&signed(
+        REFRESH,
+        [10; 12],
+        &nonce_b,
+        &[(LIFETIME, vec![0, 0, 0, 0])],
+    ))
+    .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp))
+            .unwrap()
+            .class,
+        2
+    );
+    assert!(!server.own_public_targets.contains_key(&rel_b.port()));
+    udp.send(&ch_ab).unwrap();
+    drive_until(&mut server, |s| s.stats().dropped_packets == 2);
+}
+
+#[test]
+fn local_listen_rejects_non_loopback_collisions_and_peer_bridge() {
+    let mut non_loopback = Config::local(vec![1; 32]);
+    non_loopback.local_listen = Some("192.0.2.5:3479".parse().unwrap());
+    assert!(Server::bind(non_loopback).is_err());
+
+    let mut clash_listen = Config::local(vec![1; 32]);
+    clash_listen.listen = "127.0.0.1:41234".parse().unwrap();
+    clash_listen.local_listen = Some("127.0.0.1:41234".parse().unwrap());
+    assert!(Server::bind(clash_listen).is_err());
+
+    let mut clash_map = Config::local(vec![1; 32]);
+    clash_map.listen = "127.0.0.1:0".parse().unwrap();
+    clash_map.local_listen = Some("127.0.0.1:41235".parse().unwrap());
+    clash_map.relay_port_mappings = Some(vec![RelayPortMapping {
+        local_port: 41235,
+        advertised_port: 41235,
+    }]);
+    assert!(Server::bind(clash_map).is_err());
+
+    let mut bridge = Config::local(vec![1; 32]);
+    bridge.relay_ip = "127.64.0.1".parse().unwrap();
+    bridge.relay_port_range = Some((40_000, 40_009));
+    bridge.local_peer_bridge = true;
+    bridge.local_listen = Some("127.0.0.1:0".parse().unwrap());
+    assert!(Server::bind(bridge).is_err());
+}
+
+#[test]
+fn local_client_listener_enforces_auth_policy_and_bridges_hairpin_traffic() {
+    let _ports = no_child_starting();
+    let (reserved, local_ports): (Vec<_>, Vec<_>) = (0..3).map(|_| reserve_relay_port()).unzip();
+    drop(reserved);
+
+    let allowed = Arc::new(AtomicBool::new(true));
+    let gate = allowed.clone();
+    let public_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.local_listen = Some("127.0.0.1:0".parse().unwrap());
+    config.advertised_ip = Some(public_ip);
+    config.allow_loopback_peers = false;
+    config.aggregate_bytes_per_second = Some(100_000);
+    config.credential_authorizer = Some(Arc::new(move |name| {
+        !name.ends_with(":local-b") || gate.load(Ordering::Acquire)
+    }));
+    config.relay_port_mappings = Some(vec![
+        RelayPortMapping {
+            local_port: local_ports[0],
+            advertised_port: 52_000,
+        },
+        RelayPortMapping {
+            local_port: local_ports[1],
+            advertised_port: 52_001,
+        },
+        RelayPortMapping {
+            local_port: local_ports[2],
+            advertised_port: 52_002,
+        },
+    ]);
+    let mut server = bind_server(config);
+    let primary_ep = server.local_addr().unwrap();
+    let local_ep = server.local_client_addr().unwrap().unwrap();
+    assert_ne!(primary_ep, local_ep);
+
+    let udp_recv = |server: &mut Server, sock: &std::net::UdpSocket| {
+        drive_until(server, |_| sock.peek(&mut [0u8; 1024]).is_ok());
+        let mut buf = [0u8; 1024];
+        let n = sock.recv(&mut buf).unwrap();
+        buf[..n].to_vec()
+    };
+    let tcp_recv = |server: &mut Server, tcp: &mut std::net::TcpStream| {
+        drive_until(server, |_| tcp.peek(&mut [0u8; 4]).unwrap_or(0) == 4);
+        let mut header = [0u8; 4];
+        tcp.read_exact(&mut header).unwrap();
+        let total = if header[0] >> 6 == 1 {
+            4 + ((u16::from_be_bytes([header[2], header[3]]) as usize + 3) & !3)
+        } else {
+            20 + u16::from_be_bytes([header[2], header[3]]) as usize
+        };
+        let mut buf = vec![0u8; total];
+        buf[..4].copy_from_slice(&header);
+        while let Err(e) = tcp.read_exact(&mut buf[4..]) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            server.poll_once(Duration::from_millis(5)).unwrap();
+        }
+        buf
+    };
+
+    let udp_primary = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_primary.set_nonblocking(true).unwrap();
+    udp_primary.connect(primary_ep).unwrap();
+
+    let udp_local = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_local.set_nonblocking(true).unwrap();
+    udp_local.connect(local_ep).unwrap();
+
+    // Unauthenticated Allocate on local_listen is rejected with 401.
+    let mut unauth = Builder::new(ALLOCATE, 0, [1; 12]);
+    unauth.attr(TRANSPORT, &[17, 0, 0, 0]);
+    udp_local.send(&unauth.finish(None)).unwrap();
+    let raw_challenge = udp_recv(&mut server, &udp_local);
+    let challenge = Message::parse(&raw_challenge).unwrap();
+    assert_eq!((challenge.method, challenge.class), (ALLOCATE, 3));
+    let nonce_local = std::str::from_utf8(challenge.attr(NONCE).unwrap())
+        .unwrap()
+        .to_owned();
+
+    let realm = server.config.realm.clone();
+    let user_a = format!("{}:primary-a", unix_time() + 300);
+    let key_a = auth::key(
+        &user_a,
+        &realm,
+        &auth::credential(&server.config.secret, &user_a),
+    );
+    let nonce_a = server
+        .nonces
+        .issue(unix_time(), udp_primary.local_addr().unwrap().ip(), &realm);
+
+    let user_b = format!("{}:local-b", unix_time() + 300);
+    let key_b = auth::key(
+        &user_b,
+        &realm,
+        &auth::credential(&server.config.secret, &user_b),
+    );
+
+    let signed = |user: &str,
+                  key: &[u8; 16],
+                  method,
+                  tx: [u8; 12],
+                  nonce: &str,
+                  attrs: &[(u16, Vec<u8>)]| {
+        let mut b = Builder::new(method, 0, tx);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (k, v) in attrs {
+            b.attr(*k, v);
+        }
+        b.finish(Some(key))
+    };
+
+    udp_primary
+        .send(&signed(
+            &user_a,
+            &key_a,
+            ALLOCATE,
+            [2; 12],
+            &nonce_a,
+            &[(TRANSPORT, vec![17, 0, 0, 0])],
+        ))
+        .unwrap();
+    let rel_a = Message::parse(&udp_recv(&mut server, &udp_primary))
+        .unwrap()
+        .address(RELAYED)
+        .unwrap();
+
+    udp_local
+        .send(&signed(
+            &user_b,
+            &key_b,
+            ALLOCATE,
+            [3; 12],
+            &nonce_local,
+            &[(TRANSPORT, vec![17, 0, 0, 0])],
+        ))
+        .unwrap();
+    let rel_b = Message::parse(&udp_recv(&mut server, &udp_local))
+        .unwrap()
+        .address(RELAYED)
+        .unwrap();
+    assert_ne!(rel_a, rel_b);
+    assert_eq!(server.last_remote_allocation(), None);
+
+    // Loopback/private peers stay forbidden on local_listen (403).
+    for forbidden_ip in ["127.0.0.1", "10.2.0.1"] {
+        let addr: SocketAddr = format!("{forbidden_ip}:40000").parse().unwrap();
+        let (pb, plen) = address_value(addr, &[4; 12]);
+        udp_local
+            .send(&signed(
+                &user_b,
+                &key_b,
+                PERMISSION,
+                [4; 12],
+                &nonce_local,
+                &[(PEER, pb[..plen].to_vec())],
+            ))
+            .unwrap();
+        let raw_reply = udp_recv(&mut server, &udp_local);
+        let reply = Message::parse(&raw_reply).unwrap();
+        assert_eq!((reply.method, reply.class), (PERMISSION, 3));
+    }
+
+    // Permit each other's public relayed endpoints and deregister relay sockets so
+    // only in-process hairpinning can carry traffic.
+    for client_key in server
+        .allocations
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+    {
+        server
+            .poll
+            .registry()
+            .deregister(&mut server.allocations.get_mut(&client_key).unwrap().socket)
+            .unwrap();
+    }
+
+    let (pa_bytes, pa_len) = address_value(rel_b, &[5; 12]);
+    udp_primary
+        .send(&signed(
+            &user_a,
+            &key_a,
+            PERMISSION,
+            [5; 12],
+            &nonce_a,
+            &[(PEER, pa_bytes[..pa_len].to_vec())],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_primary))
+            .unwrap()
+            .class,
+        2
+    );
+    let (pb_bytes, pb_len) = address_value(rel_a, &[6; 12]);
+    udp_local
+        .send(&signed(
+            &user_b,
+            &key_b,
+            PERMISSION,
+            [6; 12],
+            &nonce_local,
+            &[(PEER, pb_bytes[..pb_len].to_vec())],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_local))
+            .unwrap()
+            .class,
+        2
+    );
+
+    // Bidirectional UDP <-> local UDP Send/Data indications.
+    let mut ind_ab = Builder::new(SEND, 1, [7; 12]);
+    ind_ab.address(PEER, rel_b).attr(DATA, b"primary-to-local");
+    udp_primary.send(&ind_ab.finish(None)).unwrap();
+    let raw_b = udp_recv(&mut server, &udp_local);
+    let got_b = Message::parse(&raw_b).unwrap();
+    assert_eq!((got_b.method, got_b.class), (DATA_METHOD, 1));
+    assert_eq!(got_b.address(PEER), Some(rel_a));
+    assert_eq!(got_b.attr(DATA), Some(b"primary-to-local".as_slice()));
+
+    let mut ind_ba = Builder::new(SEND, 1, [8; 12]);
+    ind_ba.address(PEER, rel_a).attr(DATA, b"local-to-primary");
+    udp_local.send(&ind_ba.finish(None)).unwrap();
+    let raw_a = udp_recv(&mut server, &udp_primary);
+    let got_a = Message::parse(&raw_a).unwrap();
+    assert_eq!((got_a.method, got_a.class), (DATA_METHOD, 1));
+    assert_eq!(got_a.address(PEER), Some(rel_b));
+    assert_eq!(got_a.attr(DATA), Some(b"local-to-primary".as_slice()));
+
+    // Bind channels and verify ChannelData both ways.
+    let (ca, ca_len) = address_value(rel_b, &[9; 12]);
+    udp_primary
+        .send(&signed(
+            &user_a,
+            &key_a,
+            CHANNEL_BIND,
+            [9; 12],
+            &nonce_a,
+            &[
+                (CHANNEL, vec![0x40, 0x00, 0, 0]),
+                (PEER, ca[..ca_len].to_vec()),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_primary))
+            .unwrap()
+            .class,
+        2
+    );
+    let (cb, cb_len) = address_value(rel_a, &[10; 12]);
+    udp_local
+        .send(&signed(
+            &user_b,
+            &key_b,
+            CHANNEL_BIND,
+            [10; 12],
+            &nonce_local,
+            &[
+                (CHANNEL, vec![0x40, 0x01, 0, 0]),
+                (PEER, cb[..cb_len].to_vec()),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&udp_recv(&mut server, &udp_local))
+            .unwrap()
+            .class,
+        2
+    );
+    let mut ch = Vec::new();
+    ch.extend_from_slice(&0x4001u16.to_be_bytes());
+    ch.extend_from_slice(&(10u16).to_be_bytes());
+    ch.extend_from_slice(b"ch-to-prim");
+    udp_local.send(&ch).unwrap();
+    assert_eq!(
+        wire::channel(&udp_recv(&mut server, &udp_primary)),
+        Some((0x4000, b"ch-to-prim".as_slice()))
+    );
+
+    // Also open a TCP allocation on local_listen and exchange with UDP primary.
+    let mut tcp_local =
+        std::net::TcpStream::connect_timeout(&local_ep, Duration::from_secs(2)).unwrap();
+    tcp_local.set_nodelay(true).unwrap();
+    tcp_local.set_nonblocking(true).unwrap();
+    accept_stream(&mut server);
+    let nonce_tcp = server
+        .nonces
+        .issue(unix_time(), tcp_local.local_addr().unwrap().ip(), &realm);
+    tcp_local
+        .write_all(&signed(
+            &user_b,
+            &key_b,
+            ALLOCATE,
+            [11; 12],
+            &nonce_tcp,
+            &[(TRANSPORT, vec![17, 0, 0, 0])],
+        ))
+        .unwrap();
+    let rel_tcp = Message::parse(&tcp_recv(&mut server, &mut tcp_local))
+        .unwrap()
+        .address(RELAYED)
+        .unwrap();
+    assert_ne!(rel_tcp, rel_a);
+    let (pt_bytes, pt_len) = address_value(rel_a, &[12; 12]);
+    tcp_local
+        .write_all(&signed(
+            &user_b,
+            &key_b,
+            PERMISSION,
+            [12; 12],
+            &nonce_tcp,
+            &[(PEER, pt_bytes[..pt_len].to_vec())],
+        ))
+        .unwrap();
+    assert_eq!(
+        Message::parse(&tcp_recv(&mut server, &mut tcp_local))
+            .unwrap()
+            .class,
+        2
+    );
+    let mut ind_tcp = Builder::new(SEND, 1, [13; 12]);
+    ind_tcp
+        .address(PEER, rel_a)
+        .attr(DATA, b"local-tcp-to-primary");
+    tcp_local.write_all(&ind_tcp.finish(None)).unwrap();
+    let raw_tcp = udp_recv(&mut server, &udp_primary);
+    let got_from_tcp = Message::parse(&raw_tcp).unwrap();
+    assert_eq!(got_from_tcp.address(PEER), Some(rel_tcp));
+    assert_eq!(
+        got_from_tcp.attr(DATA),
+        Some(b"local-tcp-to-primary".as_slice())
+    );
+
+    let metrics = server.relay_metrics();
+    assert_eq!(metrics.forwarded_packets, 8);
+    assert!(metrics.udp_forwarded_bytes > 0);
+    assert_eq!(server.allocation_count(), 3);
+
+    // Revoking local-b removes both local_listen allocations while primary-a stays.
+    allowed.store(false, Ordering::Release);
+    server.revoke_unauthorised(Instant::now());
+    assert_eq!(server.allocation_count(), 1);
+}
+
+#[test]
+fn the_routing_lookup_recognises_this_hosts_own_addresses() {
+    assert!(policy::routes_to_this_host("127.0.0.1".parse().unwrap()));
+    // The address this host would send from is one of its own, when it has a
+    // route at all. A documentation address never is.
+    let own = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
+        socket.connect("192.0.2.1:9")?;
+        socket.local_addr()
+    });
+    if let Ok(own) = own.map(|own| own.ip()) {
+        if !own.is_unspecified() {
+            assert!(policy::routes_to_this_host(own), "{own}");
+        }
+    }
+    assert!(!policy::routes_to_this_host("192.0.2.1".parse().unwrap()));
+}
+
+#[test]
+fn only_a_missing_route_rules_an_address_out() {
+    use std::io::ErrorKind;
+    for kind in [
+        ErrorKind::NetworkUnreachable,
+        ErrorKind::HostUnreachable,
+        ErrorKind::AddrNotAvailable,
+        ErrorKind::NetworkDown,
+    ] {
+        assert!(policy::no_route(kind), "{kind:?}");
+    }
+    // Running out of descriptors or memory, or being denied, answers nothing
+    // about the address, so the peer is refused.
+    for error in [
+        std::io::Error::from_raw_os_error(24),
+        ErrorKind::OutOfMemory.into(),
+        ErrorKind::PermissionDenied.into(),
+        ErrorKind::InvalidInput.into(),
+        ErrorKind::Other.into(),
+    ] {
+        assert!(!policy::no_route(error.kind()), "{error:?}");
+    }
+}
+
+#[test]
+fn only_public_addresses_that_are_not_the_relays_own_are_looked_up() {
+    let mut config = Config::local(vec![7; 32]);
+    config.relay_ip = "203.0.113.5".parse().unwrap();
+    config.advertised_ip = Some("198.51.100.5".parse().unwrap());
+    let needs = |config: &Config, ip: &str| policy::needs_host_check(config, ip.parse().unwrap());
+    assert!(needs(&config, "9.9.9.9"));
+    // The relay's own addresses are admitted per live port instead.
+    assert!(!needs(&config, "203.0.113.5"));
+    assert!(!needs(&config, "198.51.100.5"));
+    // Loopback is refused or explicitly allowed before any lookup.
+    assert!(!needs(&config, "127.0.0.1"));
+    config.local_peer_bridge = true;
+    assert!(!needs(&config, "9.9.9.9"));
+}
+
+#[test]
+fn a_peer_on_the_relay_hosts_own_address_is_refused() {
+    // One public address is declared to be the host's own. It is neither the
+    // relay address nor in a refused range, so only the lookup stands between
+    // an authenticated client and the host's own UDP services.
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    let mut server = bind_server(config);
+    server.host_probe = |ip| ip == "9.9.9.9".parse::<IpAddr>().unwrap();
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_nonblocking(true).unwrap();
+    client.connect(server.local_addr().unwrap()).unwrap();
+    let realm = server.config.realm.clone();
+    let user = format!("{}:host-check", unix_time() + 300);
+    let key = auth::key(
+        &user,
+        &realm,
+        &auth::credential(&server.config.secret, &user),
+    );
+    let nonce = server
+        .nonces
+        .issue(unix_time(), client.local_addr().unwrap().ip(), &realm);
+    // Sends one signed request and returns the reply's class and error code.
+    let mut number = 0u8;
+    let mut request = |server: &mut Server, method, attrs: &[(u16, Vec<u8>)]| {
+        number += 1;
+        let mut b = Builder::new(method, 0, [number; 12]);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (kind, value) in attrs {
+            b.attr(*kind, value);
+        }
+        client.send(&b.finish(Some(&key))).unwrap();
+        drive_until(server, |_| client.peek(&mut [0u8; 1024]).is_ok());
+        let mut reply = [0u8; 1024];
+        let n = client.recv(&mut reply).unwrap();
+        let reply = Message::parse(&reply[..n]).unwrap();
+        let code = reply
+            .attr(ERROR)
+            .map(|value| u16::from(value[2]) * 100 + u16::from(value[3]));
+        (reply.class, code)
+    };
+    let peer = |address: &str| {
+        let (bytes, len) = address_value(address.parse().unwrap(), &[0; 12]);
+        (PEER, bytes[..len].to_vec())
+    };
+    // XOR-PEER-ADDRESS for IPv4 depends on the cookie alone, so one encoding
+    // serves every transaction here.
+    let channel = |number: u16| (CHANNEL, vec![(number >> 8) as u8, number as u8, 0, 0]);
+
+    assert_eq!(
+        request(&mut server, ALLOCATE, &[(TRANSPORT, vec![17, 0, 0, 0])]),
+        (2, None)
+    );
+    assert_eq!(
+        request(&mut server, PERMISSION, &[peer("9.9.9.9:40000")]),
+        (3, Some(403))
+    );
+    // Port 0 asks about the address alone and is refused all the same.
+    assert_eq!(
+        request(&mut server, PERMISSION, &[peer("9.9.9.9:0")]),
+        (3, Some(403))
+    );
+    // One refused address refuses the whole request.
+    assert_eq!(
+        request(
+            &mut server,
+            PERMISSION,
+            &[peer("9.9.9.10:40000"), peer("9.9.9.9:40000")]
+        ),
+        (3, Some(403))
+    );
+    assert_eq!(
+        request(
+            &mut server,
+            CHANNEL_BIND,
+            &[channel(0x4000), peer("9.9.9.9:40000")]
+        ),
+        (3, Some(403))
+    );
+    let allocation = Client::Datagram(client.local_addr().unwrap());
+    assert!(server.allocations[&allocation].permissions.is_empty());
+    assert!(server.allocations[&allocation].channels.is_empty());
+
+    // Another public address is unaffected.
+    assert_eq!(
+        request(&mut server, PERMISSION, &[peer("9.9.9.10:40000")]),
+        (2, None)
+    );
+    assert_eq!(
+        request(
+            &mut server,
+            CHANNEL_BIND,
+            &[channel(0x4001), peer("9.9.9.11:40000")]
+        ),
+        (2, None)
+    );
+
+    // With no permission, a Send indication to the host's address is dropped.
+    let dropped = server.stats().dropped_packets;
+    let mut send = Builder::new(SEND, 1, [99; 12]);
+    send.address(PEER, "9.9.9.9:40000".parse().unwrap())
+        .attr(DATA, b"to the host itself");
+    client.send(&send.finish(None)).unwrap();
+    drive_until(&mut server, |server| {
+        server.stats().dropped_packets == dropped + 1
+    });
+}
+
+#[test]
+fn a_request_naming_too_many_addresses_gets_a_bounded_number_of_lookups() {
+    use std::sync::atomic::AtomicUsize;
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    let mut server = bind_server(config);
+    server.host_probe = |_| {
+        LOOKUPS.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = held.local_addr().unwrap();
+    let realm = server.config.realm.clone();
+    let user = format!("{}:lookups", unix_time() + 300);
+    let key = auth::key(
+        &user,
+        &realm,
+        &auth::credential(&server.config.secret, &user),
+    );
+    let nonce = server.nonces.issue(unix_time(), client.ip(), &realm);
+    let signed = |method, transaction: [u8; 12], attrs: &[(u16, Vec<u8>)]| {
+        let mut b = Builder::new(method, 0, transaction);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        for (kind, value) in attrs {
+            b.attr(*kind, value);
+        }
+        b.finish(Some(&key))
+    };
+    server.receive(
+        Client::Datagram(client),
+        client,
+        &signed(ALLOCATE, [1; 12], &[(TRANSPORT, vec![17, 0, 0, 0])]),
+    );
+    assert_eq!(server.allocation_count(), 1);
+    // More distinct public addresses than an allocation may hold, each named
+    // twice. The codec accepts at most 128 attributes in one message.
+    let peers: Vec<_> = (0..MAX_PEERS + 8)
+        .flat_map(|index| [index, index])
+        .map(|index| {
+            let address = SocketAddr::new(IpAddr::V4([9, 9, 8, index as u8].into()), 40_000);
+            let (bytes, len) = address_value(address, &[2; 12]);
+            (PEER, bytes[..len].to_vec())
+        })
+        .collect();
+    server.receive(
+        Client::Datagram(client),
+        client,
+        &signed(PERMISSION, [2; 12], &peers),
+    );
+    assert_eq!(LOOKUPS.load(Ordering::Relaxed), MAX_PEERS);
+    assert!(
+        server.allocations[&Client::Datagram(client)]
+            .permissions
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_store_counts_allocations_by_username_without_scanning() {
+    let mut config = Config::local(vec![7; 32]);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.max_per_user = 2;
+    let mut server = bind_server(config);
+    let realm = server.config.realm.clone();
+    // One expiry for every username: two calls a second apart would otherwise
+    // name two different credentials.
+    let expiry = unix_time() + 300;
+    let held: Vec<_> = (0..5)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let allocate = |server: &mut Server, index: usize, label: &str| {
+        let client = held[index].local_addr().unwrap();
+        let user = format!("{expiry}:{label}");
+        let key = auth::key(
+            &user,
+            &realm,
+            &auth::credential(&server.config.secret, &user),
+        );
+        let nonce = server.nonces.issue(unix_time(), client.ip(), &realm);
+        let mut b = Builder::new(ALLOCATE, 0, [index as u8 + 1; 12]);
+        b.attr(USERNAME, user.as_bytes());
+        b.attr(REALM, realm.as_bytes());
+        b.attr(NONCE, nonce.as_bytes());
+        b.attr(TRANSPORT, &[17, 0, 0, 0]);
+        server.receive(Client::Datagram(client), client, &b.finish(Some(&key)));
+        (Client::Datagram(client), user)
+    };
+    let (first, shared) = allocate(&mut server, 0, "shared");
+    let (second, _) = allocate(&mut server, 1, "shared");
+    let (third, _) = allocate(&mut server, 2, "shared");
+    let (_, other) = allocate(&mut server, 3, "other");
+    // The third exceeds the per-credential quota; another credential does not.
+    assert!(!server.allocations.contains_key(&third));
+    assert_eq!(server.allocations.user_count(&shared), 2);
+    assert_eq!(server.allocations.user_count(&other), 1);
+    assert_eq!(server.relay_metrics().user_quota_refusals, 1);
+
+    // A lease that has ended is dropped before the quota refuses a new one,
+    // without waiting for the sweep.
+    server
+        .allocations
+        .get_mut(&first)
+        .expect("first allocation")
+        .expires = Instant::now();
+    let (fourth, _) = allocate(&mut server, 4, "shared");
+    assert!(server.allocations.contains_key(&fourth));
+    assert!(!server.allocations.contains_key(&first));
+    assert_eq!(server.allocations.user_count(&shared), 2);
+
+    server.remove_allocation(second);
+    server.remove_allocation(fourth);
+    assert_eq!(server.allocations.user_count(&shared), 0);
+    assert!(!server.allocations.by_user.contains_key(&shared));
+    assert_eq!(server.allocations.user_count(&other), 1);
 }
 
 #[cfg(feature = "fixture-counts")]

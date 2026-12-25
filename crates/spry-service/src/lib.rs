@@ -14,9 +14,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use node::{PrivateSettings, ServiceState};
+use node::{PrivateSettings, ServiceState, refusal_body};
 use serde_json::{Value, json};
-use spry_access::{Authority, Config, MAX_BODY, PUBLIC_PATH, Refused, Seal};
+use spry_access::{Authority, Config, MAX_BODY, PUBLIC_PATH, Refusal, Refused, Seal};
 use std::{
     convert::Infallible,
     env,
@@ -204,13 +204,15 @@ async fn dispatch(
     state: State,
     peer: IpAddr,
     assets: UiAssets,
-) -> spry_access::Result<Response<Full<Bytes>>> {
+) -> std::result::Result<Response<Full<Bytes>>, Refusal> {
     let path = request.uri().path();
     if request.uri().query().is_some() || path.len() > 128 {
-        return Err(Refused(404, "Not found."));
+        return Err(Refused(404, "Not found.").into());
     }
     if path == PUBLIC_PATH {
-        return public_dispatch(request, state, peer).await;
+        return public_dispatch(request, state, peer)
+            .await
+            .map_err(Into::into);
     }
     let origin = request
         .headers()
@@ -224,7 +226,7 @@ async fn dispatch(
             .origins
             .contains(origin)
         {
-            return Err(Refused(403, "Request refused."));
+            return Err(Refused(403, "Request refused.").into());
         }
     }
     if request.method() == "OPTIONS" {
@@ -253,20 +255,20 @@ async fn dispatch(
             ),
             "/v1/status" => {
                 let authority = state.lock().map_err(|_| Refused(503, "Unavailable."))?;
-                if let Some(policy) = state.node_policy.as_ref().filter(|policy| policy.is_desk()) {
+                if let Some(policy) = state.node_policy.as_ref().filter(|policy| policy.keeper()) {
                     json_response(200, policy.status(authority.config.ready))
                 } else {
                     json_response(
                         200,
-                        json!({"ready":authority.config.ready,"endpoint":authority.config.endpoint,"audience":authority.config.audience,"paired":authority.has_pairings(),"ownerCheck":state.supports_owner_check(&authority)?,"liveRevocation":state.node_policy.is_some(),"privateRelay":authority.config.audience.is_some(),"controlReady":state.private()?.is_some_and(|private|private.control_ready()),"message":if authority.config.ready { "Ready to pair with KithMoot." } else { authority.config.readiness }}),
+                        json!({"ready":authority.config.ready,"endpoint":authority.config.endpoint,"audience":authority.config.audience,"paired":authority.has_pairings(),"ownerCheck":state.supports_owner_check(&authority)?,"liveRevocation":state.live_revocation(),"privateRelay":authority.config.audience.is_some(),"controlReady":state.private()?.is_some_and(|private|private.control_ready()),"message":if authority.config.ready { "Ready to pair with KithMoot." } else { authority.config.readiness }}),
                     )
                 }
             }
-            _ => return Err(Refused(404, "Not found.")),
+            _ => return Err(Refused(404, "Not found.").into()),
         });
     }
     if request.method() != "POST" || !path.starts_with("/v1/") {
-        return Err(Refused(404, "Not found."));
+        return Err(Refused(404, "Not found.").into());
     }
     // Keyed by the caller the proxy saw, not the proxy itself, so one
     // caller's flood cannot spend the allowance of owners and paired apps.
@@ -292,7 +294,7 @@ async fn dispatch(
             None => false,
         };
         if !admitted {
-            return Err(refusal);
+            return Err(refusal.into());
         }
     }
     json_headers(request.headers(), MAX_BODY)?;
@@ -303,7 +305,7 @@ async fn dispatch(
         .ok_or(Refused(401, "Approval required."))?
         .to_owned();
     if header.len() > 4096 {
-        return Err(Refused(401, "Approval required."));
+        return Err(Refused(401, "Approval required.").into());
     }
     let path = path.to_owned();
     let body = read_body(request.into_body(), MAX_BODY).await?;
@@ -353,7 +355,10 @@ async fn serve(
     });
     let mut response = match dispatch(request, state, peer, assets).await {
         Ok(response) => response,
-        Err(Refused(status, message)) => json_response(status, json!({"error":message})),
+        Err(refusal) => {
+            let (status, body) = refusal_body(refusal);
+            json_response(status, body)
+        }
     };
     if public {
         response.headers_mut().insert(
@@ -707,7 +712,7 @@ pub async fn run_with_assets(
             authority.set_vouching(false);
             ServiceState::node(authority, pairing)
         } else if live {
-            ServiceState::with_live_access(authority, None)
+            ServiceState::standalone(authority)
         } else {
             ServiceState::new(authority)
         }
@@ -1623,6 +1628,40 @@ mod tests {
             assert!(preflight.starts_with("http/1.1 204"), "{preflight}");
             assert!(preflight.contains("access-control-allow-origin: https://calls.example\r\n"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_json_refusal_carries_its_code_and_an_origin_refusal_has_none() {
+        let address = host(false, true).await;
+        let token = "A".repeat(43);
+        let removal = json!({"pairing":token,"grant":token}).to_string();
+        let path = "/v1/grants/remove";
+        let refused = send(
+            address,
+            "POST",
+            path,
+            &json(&proof(9, path, &removal)),
+            &removal,
+        )
+        .await;
+        assert!(refused.starts_with("http/1.1 403"), "{refused}");
+        assert_eq!(
+            body(&refused),
+            json!({"error":"Approval required.","code":"pairing-unknown"})
+        );
+        let foreign = send(
+            address,
+            "POST",
+            path,
+            &json(&format!(
+                "Origin: https://elsewhere.example\r\n{}",
+                proof(9, path, &removal)
+            )),
+            &removal,
+        )
+        .await;
+        assert!(foreign.starts_with("http/1.1 403"), "{foreign}");
+        assert_eq!(body(&foreign), json!({"error":"Request refused."}));
     }
 
     #[test]

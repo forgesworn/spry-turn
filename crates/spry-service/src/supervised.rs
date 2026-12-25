@@ -9,7 +9,8 @@
 //! room grant is sealed (`SPRY_ROOM_SEAL=required`), and every network value
 //! is supplied explicitly: nothing is discovered or guessed.
 use crate::{
-    node::{ServiceState, relay_options},
+    node::{ServiceState, refusal_body, relay_options},
+    node_profile::Policy,
     now,
     public::SetupError,
     public_v4,
@@ -60,8 +61,9 @@ const STATUS_SECONDS: u64 = 5;
 /// allocation cap; every mapping is a router entry.
 pub(crate) const MAX_MAPPINGS: usize = 64;
 /// Room-grant paths, the only control paths this mode answers.
-const PATHS: [&str; 4] = [
+const PATHS: [&str; 5] = [
     "/v1/grants",
+    "/v1/grants/remove",
     "/v1/grants/devices",
     "/v1/grants/vouch",
     "/v1/credentials",
@@ -80,6 +82,8 @@ const BIND: SetupError =
     SetupError("--bind must be the concrete local IPv4 address of the hosting interface");
 const PUBLIC_IP: SetupError = SetupError("--public-ip must be a public unicast IPv4 address");
 const LISTEN_PORT: SetupError = SetupError("--listen-port must be an integer from 1024 to 65535");
+const LOCAL_LISTEN_PORT: SetupError =
+    SetupError("--local-listen-port must be an integer from 1024 to 65535");
 const PUBLIC_UDP_PORT: SetupError =
     SetupError("--public-udp-port must be an integer from 1024 to 65535");
 const PUBLIC_TCP_PORT: SetupError =
@@ -232,6 +236,7 @@ pub(crate) struct Settings {
     bind: Ipv4Addr,
     public_ip: Ipv4Addr,
     listen_port: u16,
+    local_listen_port: Option<u16>,
     public_udp_port: u16,
     public_tcp_port: u16,
     mappings: Vec<(u16, u16)>,
@@ -335,6 +340,7 @@ impl Settings {
                     | "--bind"
                     | "--public-ip"
                     | "--listen-port"
+                    | "--local-listen-port"
                     | "--public-udp-port"
                     | "--public-tcp-port"
                     | "--relay-port-map"
@@ -515,6 +521,17 @@ impl Settings {
                 None,
             )
         };
+        let local_listen_port = single
+            .get("--local-listen-port")
+            .map(|value| high_port(value).ok_or(LOCAL_LISTEN_PORT))
+            .transpose()?;
+        if bind.is_loopback()
+            && local_listen_port.is_some_and(|port| {
+                port == listen_port || mappings.iter().any(|(local, _)| *local == port)
+            })
+        {
+            return Err(LOCAL_LISTEN_PORT);
+        }
         let allocations = single
             .get("--max-allocations")
             .map_or(Some(HOME_ALLOCATIONS), |value| {
@@ -558,6 +575,7 @@ impl Settings {
             bind,
             public_ip,
             listen_port,
+            local_listen_port,
             public_udp_port,
             public_tcp_port,
             mappings,
@@ -585,6 +603,16 @@ impl Settings {
         ]
     }
 
+    /// Same-host loopback TURN URLs when `--local-listen-port` is configured.
+    /// Never included in guest credential answers.
+    pub(crate) fn local_urls(&self) -> Option<Vec<String>> {
+        let port = self.local_listen_port?;
+        Some(vec![
+            format!("turn:{}:{port}?transport=udp", Ipv4Addr::LOCALHOST),
+            format!("turn:{}:{port}?transport=tcp", Ipv4Addr::LOCALHOST),
+        ])
+    }
+
     /// Take the router's grant as the public address, listener ports and
     /// allocation map. The same rules as the explicit options apply.
     pub(crate) fn apply(&mut self, values: &Values) -> Result<(), SetupError> {
@@ -609,7 +637,12 @@ impl Settings {
                     && locals.insert(*local)
                     && publics.insert(*public)
             });
-        if !valid {
+        if !valid
+            || (self.bind.is_loopback()
+                && self
+                    .local_listen_port
+                    .is_some_and(|port| values.map.iter().any(|(local, _)| *local == port)))
+        {
             return Err(PORT_MAP);
         }
         self.public_ip = values.public_ip;
@@ -650,6 +683,9 @@ impl Settings {
     pub(crate) fn relay_config(&self) -> turn::Config {
         let mut config = turn::Config::local(self.secret.clone());
         config.listen = SocketAddr::from((self.bind, self.listen_port));
+        config.local_listen = self
+            .local_listen_port
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         config.relay_ip = self.bind.into();
         config.advertised_ip = Some(self.public_ip.into());
         config.relay_port_range = None;
@@ -735,16 +771,25 @@ fn status_line((allocations, bytes_relayed, last): (u64, u64, Option<u64>)) -> V
 
 /// The TURN relay, in this process, so one stdin guard ends both.
 struct EmbeddedRelay {
+    policy: Arc<Policy>,
     stop: Arc<AtomicBool>,
+    waker: turn::WakeHandle,
     counts: Arc<Counts>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl EmbeddedRelay {
-    fn start(config: turn::Config, carried: (u64, Option<u64>)) -> io::Result<Self> {
-        let mut server = Server::bind(config)?;
+    fn start(
+        config: turn::Config,
+        carried: (u64, Option<u64>),
+        policy: Arc<Policy>,
+    ) -> io::Result<Self> {
+        let mut server = policy.bind(config)?;
+        let waker = server.waker();
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
         let counts = Arc::new(Counts {
+            bytes_relayed: AtomicU64::new(carried.0),
+            last_allocation: AtomicU64::new(carried.1.unwrap_or(0)),
             carried_bytes: carried.0,
             carried_last: carried.1.unwrap_or(0),
             ..Counts::default()
@@ -753,15 +798,18 @@ impl EmbeddedRelay {
         let thread = thread::Builder::new()
             .name("spry-forwarding".into())
             .spawn(move || {
+                published.publish(&server);
                 while !running.load(Ordering::Acquire) {
-                    if server.poll_once(Duration::from_millis(50)).is_err() {
+                    if server.poll_once(Duration::from_secs(60)).is_err() {
                         break;
                     }
                     published.publish(&server);
                 }
             })?;
         Ok(Self {
+            policy,
             stop,
+            waker,
             counts,
             thread: Some(thread),
         })
@@ -776,6 +824,7 @@ impl EmbeddedRelay {
     }
     fn halt(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.waker.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -790,7 +839,7 @@ impl EmbeddedRelay {
         // The old sockets close with the thread; a TCP listener may need a
         // moment to be free again.
         for _ in 0..10 {
-            match Self::start(config.clone(), (bytes, last)) {
+            match Self::start(config.clone(), (bytes, last), self.policy.clone()) {
                 Ok(relay) => {
                     *self = relay;
                     return Ok(());
@@ -856,7 +905,7 @@ impl ControlHandler for Handler {
                 }
                 (200, body)
             }
-            Err(Refused(status, message)) => (status, json!({"error":message})),
+            Err(refusal) => refusal_body(refusal),
         }
     }
 }
@@ -1073,25 +1122,30 @@ pub(crate) async fn run(
         }
     }
     // Bind before touching state, so a port in use changes nothing on disk.
-    let mut relay =
-        EmbeddedRelay::start(settings.relay_config(), (0, None)).map_err(|_| RELAY_START)?;
+    let policy = Arc::new(Policy::new(None));
+    let mut relay = EmbeddedRelay::start(settings.relay_config(), (0, None), policy.clone())
+        .map_err(|_| RELAY_START)?;
     let (mut authority, pairing) = authority(&settings, &uri, now())?;
     authority.config.ready = true;
-    let state = Arc::new(ServiceState::new(authority));
+    let state = Arc::new(ServiceState::supervised(authority, policy));
     let runtime = SignallingRuntime::start(
         identity.clone(),
         Arc::new(Handler::new(state.clone(), identity)),
         options,
     );
     runtime.control.configure(endpoint);
-    out.line(json!({
+    let mut ready = json!({
         "v":1,
         "event":"ready",
         "endpoint":uri,
         "pairing":pairing,
         "urls":settings.urls(),
         "relayPortMap":settings.mappings,
-    }));
+    });
+    if let Some(local_urls) = settings.local_urls() {
+        ready["localUrls"] = json!(local_urls);
+    }
+    out.line(ready);
     let mut reported = relay.counts();
     out.line(status_line(reported));
     let mut monitor = tokio::time::interval(Duration::from_secs(1));
@@ -1148,7 +1202,7 @@ pub(crate) async fn run(
                 // Counts again only when they have moved, and no faster than
                 // every few seconds, so the line is bounded and silent when idle.
                 seconds += 1;
-                if seconds % STATUS_SECONDS == 0 {
+                if seconds.is_multiple_of(STATUS_SECONDS) {
                     let counts = relay.counts();
                     if counts != reported {
                         out.line(status_line(counts));

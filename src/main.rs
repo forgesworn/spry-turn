@@ -7,6 +7,7 @@ Set SPRY_TURN_SECRET to an operator-generated secret of at least 32 bytes.\n\
 The credential command emits a TURN REST username/password JSON pair.\n\n\
 Options:\n\
   --listen ADDRESS              UDP and TCP listener (127.0.0.1:3478)\n\
+  --local-listen ADDRESS        Optional loopback UDP/TCP listener for same-host clients\n\
   --relay-ip IP                 Local relay bind address (listener IP)\n\
   --relay-ports FIRST:LAST       Inclusive UDP relay range (OS ephemeral by default)\n\
   --relay-port-map LOCAL:PUBLIC  Repeatable UDP port pair, max 1024; excludes range\n\
@@ -19,8 +20,9 @@ Options:\n\
   --aggregate-bytes-per-second N Total relayed bandwidth cap (unset by default)\n\
   --allow-loopback-peers         Local interop tests only; requires loopback listener\n\
   --exit-on-stdin-close          Serve only: exit when the supervisor's stdin pipe closes\n\
+  --stats-interval SECONDS       Serve only: print aggregate counters to stderr (off)\n\
   --tls-listen ADDRESS           Optional TLS listener (requires tls build feature)\n\
-  --tls-cert FILE --tls-key FILE PEM certificate and private key\n\n\
+  --tls-cert FILE --tls-key FILE PEM certificate and private key, re-read when renewed\n\n\
 No service discovery, hosted endpoints, room authority or media processing.\n";
 
 fn main() -> ExitCode {
@@ -53,7 +55,10 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         auth,
         turn::{Config, MAX_RELAY_PORT_MAPPINGS, RelayPortMapping, Server, unix_time},
     };
-    use std::{net::SocketAddr, time::Duration};
+    use std::{
+        net::SocketAddr,
+        time::{Duration, Instant},
+    };
     let secret = env::var("SPRY_TURN_SECRET")
         .map_err(|_| "SPRY_TURN_SECRET is required")?
         .into_bytes();
@@ -66,6 +71,7 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut label = String::from("client");
     let mut relay_given = false;
     let mut exit_on_stdin_close = false;
+    let mut stats_interval: Option<u64> = None;
     let mut tls_address: Option<SocketAddr> = None;
     let mut cert: Option<String> = None;
     let mut key: Option<String> = None;
@@ -91,6 +97,7 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let value = iter.next().ok_or("option requires a value")?;
         match option.as_str() {
             "--listen" => config.listen = value.parse()?,
+            "--local-listen" => config.local_listen = Some(value.parse()?),
             "--relay-ip" => {
                 config.relay_ip = value.parse()?;
                 relay_given = true;
@@ -125,6 +132,13 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--ttl" if credential => ttl = value.parse()?,
             "--label" if credential => label = value,
+            "--stats-interval" if !credential => {
+                let seconds: u64 = value.parse()?;
+                if !(1..=86_400).contains(&seconds) {
+                    return Err("use a --stats-interval of 1..86400 seconds".into());
+                }
+                stats_interval = Some(seconds);
+            }
             "--tls-listen" => tls_address = Some(value.parse()?),
             "--tls-cert" => cert = Some(value),
             "--tls-key" => key = Some(value),
@@ -152,20 +166,16 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if config.allow_loopback_peers && !config.listen.ip().is_loopback() {
         return Err("loopback-peer testing requires a loopback-only listener".into());
     }
+    #[cfg(feature = "tls")]
+    let mut certificate_files = None;
     if let Some(address) = tls_address {
         #[cfg(feature = "tls")]
         {
-            use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-            use std::sync::Arc;
             let cert = cert.ok_or("--tls-cert is required")?;
             let key = key.ok_or("--tls-key is required")?;
-            let certificates =
-                CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
-            let key = PrivateKeyDer::from_pem_file(key)?;
-            let tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certificates, key)?;
-            config.tls = Some((address, Arc::new(tls)));
+            let (files, tls) = spry_turn::tls::CertificateFiles::load(cert, key)?;
+            config.tls = Some((address, tls));
+            certificate_files = Some(files);
         }
         #[cfg(not(feature = "tls"))]
         {
@@ -202,7 +212,75 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         env!("CARGO_PKG_VERSION"),
         server.local_addr()?
     );
+    // Renewal and counters are checked on the loop's own one-second wake, so
+    // neither adds a timer, a thread or a wake-up to an idle relay. A relay
+    // with neither skips the clock read as well.
+    let mut stats = stats_interval
+        .map(Duration::from_secs)
+        .map(|every| (every, Instant::now() + every));
+    #[cfg(feature = "tls")]
+    let mut certificate_check = Instant::now() + CERTIFICATE_CHECK;
+    #[cfg(feature = "tls")]
+    let renewing = certificate_files.is_some();
+    #[cfg(not(feature = "tls"))]
+    let renewing = false;
     loop {
         server.poll_once(Duration::from_secs(1))?;
+        if !renewing && stats.is_none() {
+            continue;
+        }
+        let now = Instant::now();
+        #[cfg(feature = "tls")]
+        if let Some(files) = certificate_files.as_mut() {
+            if now >= certificate_check {
+                certificate_check = now + CERTIFICATE_CHECK;
+                match files.refresh() {
+                    Ok(true) => eprintln!("spry-turn: serving the renewed TLS certificate"),
+                    Ok(false) => (),
+                    Err(error) => eprintln!(
+                        "spry-turn: changed TLS files refused, previous certificate kept: {error}"
+                    ),
+                }
+            }
+        }
+        if let Some((every, due)) = stats.as_mut() {
+            if now >= *due {
+                *due = now + *every;
+                eprintln!("spry-turn stats {}", stats_line(&server));
+            }
+        }
     }
+}
+
+/// How often the TLS certificate and key files are checked for renewal.
+#[cfg(all(feature = "turn", feature = "tls"))]
+const CERTIFICATE_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Aggregate counters as one JSON object. Counts and byte totals only: no
+/// client address, username, peer or per-allocation figure appears here.
+#[cfg(feature = "turn")]
+fn stats_line(server: &spry_turn::turn::Server) -> String {
+    let m = server.relay_metrics();
+    format!(
+        "{{\"udp_allocations\":{},\"stream_allocations\":{},\"stream_connections\":{},\
+         \"udp_forwarded_bytes\":{},\"stream_forwarded_bytes\":{},\"forwarded_packets\":{},\
+         \"dropped_packets\":{},\"stream_errors\":{},\"refused_streams\":{},\
+         \"allocation_quota_refusals\":{},\"user_quota_refusals\":{},\
+         \"relay_bind_failures\":{},\"unverified_request_refusals\":{},\
+         \"verified_request_refusals\":{}}}",
+        m.udp_allocations,
+        m.stream_allocations,
+        m.stream_connections,
+        m.udp_forwarded_bytes,
+        m.stream_forwarded_bytes,
+        m.forwarded_packets,
+        m.dropped_packets,
+        m.stream_errors,
+        m.refused_streams,
+        m.allocation_quota_refusals,
+        m.user_quota_refusals,
+        m.relay_bind_failures,
+        m.unverified_request_refusals,
+        m.verified_request_refusals,
+    )
 }

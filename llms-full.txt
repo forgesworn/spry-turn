@@ -2,9 +2,9 @@
 
 > Lightweight Rust STUN/TURN server, embeddable native relay and WASM packet codec. MIT; maintained by TheCryptoDonkey under ForgeSworn.
 
-Needs: Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
+Needs: Rust 1.87+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
-Version 0.5.1. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
+Version 0.5.8. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
 
@@ -38,7 +38,7 @@ library and a portable **WebAssembly packet codec**. UDP and TCP clients,
 optional TLS, coturn-compatible shared-secret credentials, bounded resources
 and no media stack. MIT licensed, copyright 2026 TheCryptoDonkey. The source and GitHub prereleases are public.
 
-**Needs:** Rust 1.85+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
+**Needs:** Rust 1.87+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
 [Documentation](https://github.com/forgesworn/spry-turn/blob/main/docs/README.md) · [Quick start](https://github.com/forgesworn/spry-turn/blob/main/docs/getting-started.md) ·
 [WebRTC and native integration](https://github.com/forgesworn/spry-turn/blob/main/docs/integration.md) ·
@@ -54,6 +54,10 @@ TLS enabled in the Rust build. Linux VM results differ, including UDP
 regressions. Process RSS excludes kernel socket memory.
 See [current measurements and limitations](https://github.com/forgesworn/spry-turn/blob/main/docs/qualification-0.2.1.md)
 and the [historical UDP comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/benchmarks.md).
+
+The [portable relay comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md) measures
+live access checks, stream memory and packet timing against 0.5.3. It
+includes the slower results and controls for variation on a busy host.
 
 The first target is a server running independently on a normal computer.
 Later, an Archy owner can install it and configure KithMoot to use their
@@ -116,7 +120,8 @@ qualification. [Compatibility and remaining work](https://github.com/forgesworn/
 
 ## Run locally
 
-Rust 1.85 or later: CI builds on 1.85 and tests on current stable. Build output uses `target/`.
+Rust 1.87 or later: CI builds on 1.87 and tests on the version pinned in
+`rust-toolchain.toml`. Build output uses `target/`.
 
 ```sh
 cargo build --release
@@ -168,7 +173,11 @@ cargo build --release --features tls
 
 Use a certificate trusted by the intended clients. Local tests generate
 temporary certificates and test trust separately from public deployment.
-The process has no certificate renewal or TLS file watcher yet.
+The relay reads both files again when they change and serves the new
+certificate to connections that start after that, within a few seconds and
+without a restart. Files that do not load or match are refused and the
+previous certificate stays in use. Issuing and renewing it remains the
+operator's job.
 
 ## Embed
 
@@ -305,6 +314,7 @@ performance and explicit compatibility gaps. The source and GitHub prereleases a
 | Run the same node inside an app's own process (Android), or find the release downloads | [Embedding the relay](https://github.com/forgesworn/spry-turn/blob/main/docs/embedding.md) |
 | Open your own relay to anyone, optionally advertised on Nostr | [Public mode](https://github.com/forgesworn/spry-turn/blob/main/docs/public-mode.md) |
 | Inspect current throughput, latency and resource measurements | [Standalone qualification](https://github.com/forgesworn/spry-turn/blob/main/docs/qualification-0.2.1.md), [historical benchmarks](https://github.com/forgesworn/spry-turn/blob/main/docs/benchmarks.md) |
+| Reproduce the live-access and stream memory comparison | [Portable relay comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md) |
 | Reproduce optional performance experiments | [Batching, process scaling and PGO](https://github.com/forgesworn/spry-turn/blob/main/docs/performance-experiments.md) |
 | Test the actual KithMoot web client with an owner-selected relay | [KithMoot acceptance](https://github.com/forgesworn/spry-turn/blob/main/docs/kithmoot-acceptance.md) |
 | Review self-hosting goals, publisher boundaries and acceptance gates | [Goals and acceptance](https://github.com/forgesworn/spry-turn/blob/main/GOALS.md) |
@@ -355,7 +365,7 @@ cd spry-turn
 ```
 
 Source is the portable installation path. Cargo and npm publication are
-disabled. The public v0.5.1 GitHub prerelease carries both executables
+disabled. The public v0.5.8 GitHub prerelease carries both executables
 (`spry-turn` and `spry-node`) for macOS arm64, Windows x64 (unsigned) and
 Linux x64 and arm64, the Android library, the exact source,
 `release-manifest.json` and `SHA256SUMS`; see
@@ -363,7 +373,7 @@ Linux x64 and arm64, the Android library, the exact source,
 it in an empty directory:
 
 ```sh
-gh release download v0.5.1 --repo forgesworn/spry-turn
+gh release download v0.5.8 --repo forgesworn/spry-turn
 shasum -a 256 -c SHA256SUMS
 ```
 
@@ -372,9 +382,16 @@ attestation; check one with
 `gh attestation verify <file> --repo forgesworn/spry-turn`. Releases up to
 v0.4.2 have checksums only.
 
-[Download v0.5.1](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.1).
+[Download v0.5.8](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.8).
 WASM is a source build.
-The older [v0.5.0](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.0),
+The older [v0.5.7](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.7),
+[v0.5.6](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.6),
+[v0.5.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.5),
+[v0.5.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.4),
+[v0.5.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.3),
+[v0.5.2](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.2),
+[v0.5.1](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.1),
+[v0.5.0](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.0),
 [v0.4.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.5),
 [v0.4.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.4),
 [v0.4.3](https://github.com/forgesworn/spry-turn/releases/tag/v0.4.3),
@@ -389,10 +406,10 @@ ARM64 and WASM) releases retain their original archives; those do not contain
 the newer options. Existing archives and tags retain their original bytes.
 A release does not establish production or physical-device acceptance.
 
-Rust 1.85 or newer is declared; Rust 1.94.1 and 1.96 were used for the
-initial verification and native M4 measurements. Current CI checks stable
-Rust on Linux and macOS. Python 3, Node 24, OpenSSL and Chromium are test
-tools, not server runtime dependencies.
+Rust 1.87 or newer is declared; Rust 1.94.1 and 1.96 were used for the
+initial verification and native M4 measurements. Current CI uses the version
+pinned in `rust-toolchain.toml` on Linux and macOS. Python 3, Node 24,
+OpenSSL and Chromium are test tools, not server runtime dependencies.
 
 ## Build and start
 
@@ -446,8 +463,9 @@ cargo build --locked --release --features tls
 ```
 
 Provide your own PEM files and client-trusted certificate. The TLS listener
-is additional to the UDP/TCP listener. This initial server does not renew
-certificates or reload TLS files automatically.
+is additional to the UDP/TCP listener. The server does not renew
+certificates. It reads the files again when a renewal replaces them, so no
+restart is needed: see [the operator guide](https://github.com/forgesworn/spry-turn/blob/main/docs/operations.md#peer-policy-and-tls).
 
 ## Check the installation
 
@@ -648,6 +666,13 @@ deterministic pre-trusted pairing; owner claim codes, extra pairings and
 member vouching are refused. The normal standalone, private and supervised
 profiles retain their existing behaviour when the setting is absent.
 
+On this profile the client listeners decline standalone STUN Binding
+requests with a 403 error and no mapped address. A health check can verify
+that refusal. The node remains reachable for the TURN login exchange.
+Authorised clients obtain their mapped address during allocation and
+exchange ICE checks through the relay. Do not configure this listener
+as a separate STUN service.
+
 The desk uses the existing signed grant creation, device registration and
 grant removal paths. In this profile a device registration that adds keys
 also supplies `expiration`, taken from their keeper-signed grant. Batch
@@ -670,10 +695,12 @@ relay polls it at most 50 ms apart to free idle revoked allocations. Revoking
 one room does not rotate the common secret or end another room's calls.
 Restarting the service starts with no issued usernames or desk lease.
 
-Signed `POST /v1/node/status`, with the same body as the lease request,
-returns only readiness, lease state, allocation count and forwarded byte
-count. The profile's unauthenticated `GET /v1/status` has the same bounded
-shape, with no address, room id, key or login. Issued username state has a
+The profile's unauthenticated `GET /v1/status` returns readiness, lease
+state, allocation count and forwarded byte count, with no address, room id,
+key or login. Signed `POST /v1/node/status`, with the same body as the lease
+request, adds [aggregate metrics](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#private-node-observation).
+Include `"metricsVersion":2` for request refusals split by address
+verification. Issued username state has a
 16,384-entry cap; reaching it refuses further issuance rather than evicting
 live logins.
 
@@ -909,6 +936,101 @@ never enable it in a deployed node.
 
 ## Owner statistics and access administration
 
+### Check access to a standalone HTTPS relay
+
+When a paired device shows an eight-digit code in KithMoot Room privacy,
+open your own Spry page, choose **Confirm owner access**, enter the code
+and approve the signature. Return to KithMoot and choose **Check confirmation**.
+Only use a code you started on your own device. The check leaves existing
+calls, grants and pairings alone. It records that Spry accepted an owner
+action. It cannot establish who operates the host or what they log.
+
+The standard HTTPS service advertises `ownerCheck` through `/v1/status`.
+The following three requests use the existing signed HTTP transport.
+
+1. A paired app posts `pairing`, a fresh 32-byte lowercase hex `challenge`
+   and `action` set to `start` to `/v1/pairings/check-owner`. Spry returns
+   `v` equal to 1, the challenge, an eight-digit `code` string and
+   `expiresAt` in Unix seconds.
+2. A separately configured owner signs a POST to `/v1/owner/confirm` with
+   just `code`. The reply contains only `confirmed` set to true.
+3. The paired app repeats step 1 with the same challenge and `action` set
+   to `check`. A boolean `confirmed` replaces the code in the reply. A
+   successful read consumes it. A pending check may be retried manually.
+
+With live revocation enabled, **Test owner revocation** uses `start-probe`
+in step 1. The response adds a random `grant` for one temporary client key.
+It expires with the code, cannot renew and stays out of saved state and the
+owner's list of ordinary grants. KithMoot tests that the login works before
+showing the code. Step 2 revokes only this temporary grant and removes its
+forwarding permissions before returning. After step 3 the client checks that
+Spry refuses both a new login and reuse of the original login before expiry.
+A timeout leaves the result unverified.
+
+One in-memory check per pairing lasts up to 115 seconds. The temporary
+test login uses the same deadline. This leaves five seconds for differences
+between clocks within the app’s two-minute limit. If the code fails to
+appear, check that the time on both devices is correct. Replacement,
+unpairing or restarting Spry invalidates it. Closing the view in KithMoot
+discards the local result. Never put request bodies or codes in logs.
+
+### Count requests in a disposable local test
+
+For a local test of the embedded relay, build the node with
+`cargo build --locked --release -p spry-service --features fixture-counts --bin spry-node`.
+The ordinary build omits these counters. Use the test build only with
+disposable accounts. The harness must drain the child’s standard output
+throughout the test.
+
+The standalone test harness sets `SPRY_LOCAL_TEST=true`,
+`SPRY_LIVE_REVOCATION=true` and `SPRY_FIXTURE_COUNTS=1` on a loopback or
+private IPv4 listener. The relay writes a line starting with
+`spry-fixture-counts ` followed by an array of four cumulative totals at
+startup and whenever they change. The order is UDP Binding, stream
+Binding, UDP Allocate and stream Allocate. The counts include validly
+framed requests before admission, including retries. A relayed packet
+containing an inner check does not count as a request to this service.
+
+Start with four zeros and require a positive control on the same listener.
+Discard a run if the stream is missing, stops or resets. No client
+address, login, message or group is in these totals. Neither the public
+status nor the private metrics API changes. A listener can report only
+requests sent to that listener.
+
+### Stop forwarding when access is removed
+
+A standalone HTTPS pairing service can set `SPRY_LIVE_REVOCATION=true`.
+Enable it before starting a new service, or arrange a maintenance window
+to restart an existing one. Restarting interrupts active calls and file
+transfers. Keep the existing private state file. Use a dedicated relay
+listener and secret. Leave public mode off and leave `SPRY_PAIRING_KEY`
+unset. The service refuses this option in public, external grant desk and
+private mesh configurations. The supervised profile has separate controls.
+
+With the option on, the standard relay runs inside `spry-node`. The owner
+page shows the effect under **Manage paired devices**. An app can still
+create a paired grant in the usual way. Removing the grant stops future
+issuance and invalidates its already issued logins, including active
+allocations. Removing a pairing applies this to every grant under it. A
+fresh grant cannot reactivate an old login. A restart forgets all issued
+logins. Packets already in transit can still arrive. Revocation cannot
+erase received data or exclude a member from the application itself.
+
+For a safe check, use **Test relay access** in a disposable KithMoot
+private group. It uses its own temporary grant. Check that the relay
+refuses both a new login and reuse of the original test login. The
+`liveRevocation` field in `GET /v1/status` describes the configuration.
+Only a working connection before revocation and an explicit rejection
+afterwards demonstrate what the tested connection did. Neither identifies
+the host operator. Never send a pairing, a login or an owner code to an
+assistant.
+
+With the option off or unset, standard standalone deployments keep their
+separate relay process. They refuse new credentials for a removed grant
+but a previously issued login may keep working until expiry.
+
+### Statistics and grants
+
 Signed-owner `POST /v1/owner/stats` requests report active allocations,
 configured limits, connected mesh peers, aggregate forwarded/dropped counters
 and the counter start time in the private-node profile. Public mode returns
@@ -920,8 +1042,9 @@ current access expiry and the number of devices issued credentials in the last
 ten minutes. It does not return room scopes, bearer grants or device keys.
 `POST /v1/owner/grants/remove` revokes one opaque grant and persists that
 revocation. Recent credential devices are not call attendance. Revocation stops
-credential renewal; existing TURN allocations can remain until their
-five-minute credentials expire.
+credential renewal. Standard standalone deployments without
+[live revocation](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md#stop-forwarding-when-access-is-removed) can retain
+existing allocations until their five-minute credentials expire.
 
 Run the independent packet test with `python3 tests/mesh.py --binary <Linux
 mesh-node example> --output .local/mesh.json`. `tests/home-flow.mjs` additionally
@@ -1001,7 +1124,7 @@ Canonical source: [docs/api.md](https://github.com/forgesworn/spry-turn/blob/mai
 
 # Rust and WASM API reference
 
-Version 0.5.1. Source is authoritative; there is no published crates.io,
+Version 0.5.8. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -1031,6 +1154,7 @@ Source: [src/turn.rs](https://github.com/forgesworn/spry-turn/blob/main/src/turn
 | Field | Default and purpose |
 |---|---|
 | `listen` | `127.0.0.1:3478`, shared UDP/TCP listening address |
+| `local_listen` | `None`; optional loopback-only UDP/TCP listener (`127.0.0.1:<port>` or `[::1]:<port>`) for same-host clients when `listen` binds a tunnel or translated interface |
 | `relay_ip` | `127.0.0.1`, local bind address of UDP peer sockets |
 | `relay_port_range` | `None` for OS ephemeral ports, or `Some((first, last))` for an inclusive nonzero UDP relay range with no fallback |
 | `relay_port_mappings` | `None`; optional 1–1024 exact `RelayPortMapping` local/public UDP pairs, excluding range mode; see [mapped ports](https://github.com/forgesworn/spry-turn/blob/main/docs/mapped-ports.md) |
@@ -1045,7 +1169,7 @@ Source: [src/turn.rs](https://github.com/forgesworn/spry-turn/blob/main/src/turn
 | `bytes_per_second` | `67108864`, aggregate byte rate per allocation across both directions |
 | `aggregate_bytes_per_second` | `None`; `Some(rate)` (non-zero) also limits payload bytes per second across every allocation together, after the per-allocation limit |
 | `credential_authorizer` | `None`; an optional `CredentialAuthorizer` callback for live host-owned username admission. Denial refuses Allocate/Refresh and payload forwarding and removes existing allocations. The callback must be bounded, prompt and deny when its state is unavailable |
-| `tls` | `None`; with `tls`, an optional address and `Arc<rustls::ServerConfig>` |
+| `tls` | `None`; with `tls`, an optional address and `Arc<rustls::ServerConfig>`. `tls::CertificateFiles::load_renewing(certificate, key)` builds one from PEM files that serves a renewed certificate without a restart, checking the files when a connection arrives; `tls::CertificateFiles::load` returns the files as well, for a host that calls `refresh()` from its own loop |
 
 `Server::bind(config)` validates configuration and binds listeners. Realm
 must contain 1–128 bytes, relay bind IP must be concrete and numeric limits
@@ -1057,7 +1181,11 @@ loopback-only listener; embedding hosts must enforce the same policy.
 |---|---|
 | `Server::bind(config: Config)` | `io::Result<Server>` |
 | `server.local_addr()` | `io::Result<SocketAddr>` |
+| `server.local_client_addr()` | `io::Result<Option<SocketAddr>>`; loopback listener address when `local_listen` is configured |
 | `server.poll_once(timeout: Duration)` | `io::Result<()>`; processes readiness and expiry work |
+| `server.waker()` | `WakeHandle` (`Clone + Send + Sync`); `handle.wake()` interrupts a blocked `poll_once` call immediately |
+| `server.disable_standalone_binding()` | Declines unauthenticated standalone STUN Binding requests with 403 and no mapped address; authenticated allocations and ICE checks are unaffected |
+| `server.watch_policy_changes(changed: Arc<AtomicBool>)` | Opt in to scanning idle allocations on a policy change or a 50 ms deadline. Give each server its own flag and call `changed.store(true, Ordering::Release)` after publishing changes to the callback's shared state. The server clears the flag before each notified scan. |
 | `server.stats()` | Copy of `limits::Stats` aggregate counters |
 | `server.relay_metrics()` | Copy of `turn::RelayMetrics`: UDP/stream allocation gauges, open streams, per-transport forwarded payload bytes, forwarded/dropped packets, stream errors, separate connection/allocation capacity refusals and request refusals by budget |
 | `server.allocation_count()` | Current number of allocations |
@@ -1068,6 +1196,17 @@ The library starts no threads. A host must keep polling and drop `Server`
 when it wants to close listeners and allocations. `Stats` contains
 `forwarded_packets`, `forwarded_bytes` and `dropped_packets`; these are
 process-local counters, not a remote monitoring or billing API.
+
+Without a change flag, a configured authoriser keeps its original per-poll
+scan. Both modes check the live authoriser for payloads and authenticated
+requests. The flag does not itself wake a blocked poll; pair it with
+`server.waker()` (`WakeHandle::wake`) to interrupt a blocked `poll_once`
+immediately on a policy or peer update. When active allocations or
+connections exist, the relay caps its wait at the next sweep or scan
+deadline; an idle server with no live allocations or connections waits
+for the caller's full timeout. A continuously busy UDP or accept socket
+yields after 32 attempts, including rejected traffic. The next poll
+resumes outstanding work without waiting for another event.
 
 ### Private node observation
 
@@ -1085,8 +1224,9 @@ uses half the advertised lifetime below two minutes, giving this profile a
 
 In the private-node profile, `POST /v1/node/status` requires the existing
 paired authority and signed HTTP proof. It adds `metrics` to the legacy
-status fields. The unauthenticated `GET /v1/status` also carries a `paired`
-boolean for owner-page feedback. No participant addresses, usernames, pairing
+status fields. The keeper's unauthenticated `GET /v1/status` omits metrics.
+The ordinary service includes a `paired` boolean for owner-page feedback.
+No participant addresses, usernames, pairing
 identifiers, room identifiers or content appear.
 
 `metrics` is `null` until the relay has produced a sample. Version 1 contains
@@ -1098,6 +1238,12 @@ identifiers, room identifiers or content appear.
 zero on relay start; gauges describe the sample. A consumer must reject
 stale observations and reset rate calculations after an outage, epoch
 change, non-increasing elapsed time or counter decrease.
+
+The default signed body is `{"v":1,"pairing":"<pairing-id>"}`. Add
+`"metricsVersion":2` to request a sample with `metrics.v` equal to 2.
+It adds `verifiedRequestRefusals` and `unverifiedRequestRefusals`, which
+count drops under the [two request budgets](https://github.com/forgesworn/spry-turn/blob/main/docs/operations.md#resource-controls).
+The version selector applies only to status. The lease request is unchanged.
 
 Forwarded bytes count accepted payload in both directions, excluding
 STUN/TURN/TLS headers. Stream bytes count payload accepted into the output
@@ -1151,13 +1297,31 @@ Source: [crates/spry-access/src/lib.rs](https://github.com/forgesworn/spry-turn/
 
 The `spry-node` service and `spry:` control channel pass these `POST`
 bodies to `Authority::handle` after the usual signed-request check, body
-limit and per-source and per-key rate limits. Every refusal is
-`{"error":"<message>"}` with the status shown.
+limit and per-source and per-key rate limits. `Authority::handle` and
+`handle_limited` return `Result<Value, Refusal>`, where
+`Refusal(status, message, code)` carries an optional code (`From<Refused>`
+converts a plain refusal). Every refusal is `{"error":"<message>"}` with the
+status shown, plus `"code"` when it has one, so a refusal with a code reads
+`{"error":"<message>","code":"<code>"}`. The `error` text is unchanged and
+deployed apps match it exactly; a client that wants to tell refusals apart
+reads `code` and treats a missing one as unknown. A node older than the codes
+sends none.
+
+| Code | Status and `error` | Raised by |
+|---|---|---|
+| `pairing-unknown` | 403 "Approval required." | `/v1/pairings/remove-self` and `/v1/grants/remove` when the signer does not hold the named pairing |
+| `pairing-unknown` | 403 "Spry is no longer paired. Pair it again." | `/v1/grants` for a pairing the signer does not hold |
+| `grant-other-pairing` | 403 "Approval required." | `/v1/grants/remove` naming a grant that belongs to another pairing |
+| `grants-full` | 429 "Spry is already helping too many calls." | `/v1/grants` for a new grant when the node holds 64 |
+
+Every other refusal, including the owner's `/v1/pairings/remove` 403, has no
+code. A grant that is already gone is not refused: `/v1/grants/remove`
+answers `{"removed":true}`.
 
 | Path | Signer | Body | Success |
 |---|---|---|---|
 | `/v1/grants` | Paired app | `{"pairing","scope"}` | `{"v":1,"endpoint","token","expiresAt"}`; one grant per pairing and scope, renewed in place |
-| `/v1/grants/remove` | Paired app | `{"pairing","grant"}` | `{"removed":true}`; drops the grant and its registered keys |
+| `/v1/grants/remove` | Paired app | `{"pairing","grant"}` | `{"removed":true}`; drops the grant and its registered keys. Also a `spry:` control path |
 | `/v1/grants/devices` | The pairing that owns the grant | `{"v":1,"pairing","grant","add":[...],"remove":[...],"seal":true,"revision":N}` | `{"v":1,"sealed":bool,"enforced":bool,"devices":N}` |
 | `/v1/grants/vouch` | A confirmed key on the grant | `{"v":1,"grant","add":[...]}` | `{"v":1,"added":N}` |
 | `/v1/credentials` | Any key, or a registered key when enforced | `{"grant"}` | TURN `urls`, `username`, `credential`, `expiresAt` (at most 5 minutes) and `accessExpiresAt` |
@@ -1192,7 +1356,10 @@ any `v` other than 1 (400 "Invalid request."). Keys are distinct lowercase
   entry with 403 "Call access has expired.", the same refusal as an expired
   grant, before counting it against the 32 concurrent device slots. A
   confirmed entry's lease renews to 30 days on use once fewer than 29 days
-  remain.
+  remain. Keeper-controlled and supervised relays check issued usernames
+  against live grants. They limit login expiry to the device's authorisation,
+  including a non-renewing vouch. Removing a device or its grant invalidates
+  its cached logins before the success reply.
 
 A grant is enforced when `Config::seal` is `Required`, or when it is `Auto`
 (the default) and the grant is sealed. `Off` stores registrations and
@@ -1764,7 +1931,7 @@ step below; installing software must not open or publish a service silently.
 | Relay sockets | Choose `--relay-ports FIRST:LAST`; allow inbound peer UDP on that range at the host and provider firewall, with required outbound UDP and return traffic |
 | NAT | If used, configure one-to-one address translation and preserve relay ports; `--public-ip` changes the advertised address only |
 | Certificate | Supply a currently valid chain trusted by the intended clients, with the DNS name used in their `turns:` URI covered by the certificate; keep its private key on the operator node |
-| Renewal | Arrange issuance, renewal and an operator-controlled restart; files are read at startup and active allocations are lost on restart |
+| Renewal | Arrange issuance and renewal, and replace both files together; the relay reads changed files again within seconds and needs no restart |
 | Readiness | Check authenticated Allocate, permitted bidirectional traffic and trusted TLS from an independent network, including a client with UDP blocked; a listening TCP socket is insufficient |
 | Retention | Read back process-manager, container, host, crash-dump and hosting-provider logging; lack of a payload/access-log writer in Spry does not disable these |
 
@@ -1807,7 +1974,7 @@ shared secret to calling clients.
 The `spry-node` standard profile starts the relay with 32 allocations, 8 per
 credential, 64 connections and 1000000 bytes per second. An operator can configure
 the first three with `SPRY_MAX_ALLOCATIONS`, `SPRY_MAX_ALLOCATIONS_PER_USER` and
-`SPRY_MAX_TCP_CONNECTIONS` (decimal integers from 1 to 512, 32 and 256 respectively; the
+`SPRY_MAX_TCP_CONNECTIONS` (decimal integers from 1 to 512, 64 and 512 respectively; the
 per-credential cap may not exceed the total), and set the rate with
 `SPRY_BYTES_PER_SECOND`. Invalid values refuse startup. The private-node
 profile does not read these settings. See
@@ -1832,10 +1999,15 @@ they can cause:
   before an address over its allowance can draw again.
 - Every other UDP request, which includes a client's first request to a
   relay, shares a separate budget of 2,000 a second (burst 2,000). Each
-  address, or IPv6 /64, may use at most 5 a second (burst 20) of it. A client
-  needs one such request when it first contacts the relay and then holds a
-  nonce for 10 minutes. Clients that offer TCP or TLS as well as UDP are not
-  affected by the UDP budget when they use those transports.
+  address, or IPv6 /64, may use at most 20 a second (burst 100) of it. A
+  client needs such a request each time it starts without a nonce for its
+  address, then holds the nonce for 10 minutes. A browser sends several for
+  every new TURN port it opens (one port per peer connection, per network and
+  per ICE restart): its first Allocate, retransmits, and STUN Binding
+  requests from the same port, which never carry a nonce. Renewals therefore
+  arrive in bursts, and several devices behind one
+  address share the allowance. Clients that offer TCP or TLS as well as UDP
+  are not affected by the UDP budget when they use those transports.
 
 IPv4-mapped IPv6 addresses count as IPv4, and other IPv6 addresses are
 grouped by /64. Per-address allowances live in two fixed tables of 4,096
@@ -1843,11 +2015,15 @@ slots each, allocated at startup: addresses that hash to the same slot share
 an allowance, and memory does not grow with the number of addresses seen.
 Requests refused by these budgets are dropped without a reply and counted by
 the library's `relay_metrics()` as `unverified_request_refusals` and
-`verified_request_refusals`; the HTTP status does not report them.
+`verified_request_refusals`. A keeper can also request
+[version 2 metrics](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#private-node-observation) on signed status calls.
+Public status omits these counters.
 Relayed payload, ChannelData and Send indications use none of these
 budgets. The challenge a relay sends in reply
 to a request without credentials is 88 bytes plus the realm, rounded up to a
-multiple of four, so a short realm keeps it small.
+multiple of four, so a short realm keeps it small. One address can therefore
+draw at most 20 challenges a second (burst 100), about 2 kB a second with the
+default realm, however many source ports it uses.
 
 UDP must reach the relay with client source addresses preserved, for
 example by using host networking. Behind a forwarder that rewrites every
@@ -1859,7 +2035,7 @@ address and so share its allowances. This applies to a UDP proxy, to some
 container runtimes' published ports, to a large shared NAT, and to clients
 behind a TCP or SNI proxy, which all appear as the proxy's address. In
 particular, all new UDP clients behind one such address share the
-per-address allowance for requests without a nonce: 5 a second, burst 20.
+per-address allowance for requests without a nonce: 20 a second, burst 100.
 Clients that already hold a nonce are not held to it.
 
 A TCP/TLS connection without an allocation is closed after 15 seconds, and
@@ -1877,6 +2053,14 @@ one source.
 
 The allocation limit does not reserve memory or raise the process's file
 descriptor limit. Authentication and stream setup also consume resources.
+Connections allocate application input and output buffers when data arrives.
+An idle connection still needs socket and connection state, plus TLS state
+where applicable.
+
+Each busy UDP listener, connected client socket, allocation socket or
+accept queue yields after 32 attempts. Rejected traffic also uses this
+allowance. The relay resumes unfinished work on the next poll so quiet
+clients and expiry checks can progress during a sustained burst.
 
 TCP/TLS input is parsed between reads: a burst of valid frames can exceed
 the 128 KiB input limit in total without requiring a larger queue. Each
@@ -1911,8 +2095,9 @@ runner's descriptor limit applies only to its own child processes.
 
 Private, loopback, link-local and multicast peers are blocked by default.
 An IPv6 instance relays only to global unicast addresses (`2000::/3`), and
-within that refuses `2001::/23` (including Teredo), the documentation ranges
-`2001:db8::/32` and `3fff::/20`, and 6to4 `2002::/16`. This also refuses IPv4-mapped and IPv4-compatible
+within that refuses `2001::/23` (including Teredo), the documentation range
+`2001:db8::/32`, 6to4 `2002::/16`, and `3ff0::/12`, which holds the
+documentation range `3fff::/20` and has no other assignment. This also refuses IPv4-mapped and IPv4-compatible
 addresses and the NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, which a
 translator would turn into IPv4 destinations. A network-specific NAT64 prefix
 inside an operator's own global range cannot be recognised: do not give an
@@ -1923,10 +2108,33 @@ Do not relax peer restrictions to work around a reachability problem.
 Two allocations on the same relay reach each other by their advertised
 addresses without the router: see [Mapped ports](https://github.com/forgesworn/spry-turn/blob/main/docs/mapped-ports.md).
 
+A host with several public addresses, which is ordinary with IPv6, has
+addresses that are neither its relay address nor in a refused range. A peer
+there would let a client with valid credentials reach the host's own UDP
+services from a local source address. CreatePermission and ChannelBind
+therefore refuse, with 403, any public address the host would deliver to
+itself. The relay asks the system's routing table once for each new address
+in such a request and sends nothing to do so. If the lookup itself cannot be
+made, for instance because the process has no descriptor left, the address is
+refused. The relay and advertised addresses are not looked up: they stay
+reachable on live allocations' ports only. There is no option to turn this
+off. The check sees the host the relay
+runs on: a relay in a container with its own network namespace does not see
+the addresses of the machine around it.
+
 TLS requires `--features tls`, an explicit listener and operator-provided
 PEM certificate/key files. Use a certificate trusted by the intended
-clients. There is no automatic renewal or file reload; replacement needs
-an operator-managed restart, which loses active state. Local browser tests
+clients. The relay does not renew a certificate, but it serves a renewed one
+without a restart: `spry-turn serve` compares both files' size and
+modification time every five seconds and reads them again when either has
+changed, and the embedded relay of `spry-node` does the same when a
+connection arrives. Connections that start afterwards get the new
+certificate; open ones and their allocations are untouched. Files that are
+missing, unreadable or do not match each other are refused, the previous
+certificate stays in use, and `spry-turn serve` says so once on stderr. Replace
+the two files together, for example by writing new files and renaming them
+into place, so that the relay is not left waiting between one file and the
+other. Local browser tests
 bypass trust for their generated certificate and do not qualify public PKI.
 
 TLS protects client-to-relay transport. It does not turn arbitrary forwarded
@@ -1938,6 +2146,12 @@ The CLI runs in the foreground and emits startup/errors to stderr. It has
 no daemonisation, HTTP health endpoint, admin UI, per-client access log or
 recording feature. An embedding host can read aggregate `Server::stats()`
 and `allocation_count()`; no remote metrics exporter is included.
+
+`spry-turn serve --stats-interval SECONDS` (1 to 86,400, off by default)
+writes one line to stderr at that interval: `spry-turn stats ` followed by a
+JSON object holding the counters of `relay_metrics()`. They are totals and
+gauges for the whole relay. The line contains no address, username, peer or
+payload, and nothing is written between intervals.
 
 Use the operator's process supervision and restrictive environment/file
 permissions. Stop a local instance with Ctrl-C. Restart closes existing
@@ -2026,6 +2240,7 @@ existing standard or private-node profile exactly as before.
 | `--bind` | Yes | The concrete local IPv4 address the listener and allocation ports bind to: not unspecified, loopback, link-local, multicast or broadcast |
 | `--public-ip` | Yes, unless `--map-ports` | The IPv4 address given to guests: public unicast, refusing private, loopback, link-local, carrier-grade NAT, documentation, benchmarking, multicast and reserved space |
 | `--listen-port` | Yes | Local TURN listener port, 1024 to 65535, shared by UDP and TCP |
+| `--local-listen-port` | No | Optional loopback-only UDP and TCP client listener (`127.0.0.1:<port>`), 1024 to 65535. For same-host clients when `--bind` routes through a tunnel such as macOS `utun`. Emits `ready.localUrls` and is never sent to guests. |
 | `--public-udp-port` | Yes, unless `--map-ports` | External UDP port of the listener, 1024 to 65535 |
 | `--public-tcp-port` | Yes, unless `--map-ports` | External TCP port of the listener, 1024 to 65535. It may differ from the UDP port. |
 | `--relay-port-map LOCAL:PUBLIC` | Yes, 1 to 64 times, unless `--map-ports` | UDP allocation port pairs, each 1024 to 65535, every local and every public port used once. No local port may be the listener port and no public port the listener's public UDP port. |
@@ -2272,6 +2487,12 @@ Standard output carries only single-line JSON objects, for the supervisor:
   `endpoint` is the exact `spry:` string the host stores as its pairing
   endpoint and offers in rooms; clients compare these strings whole.
   `pairing` is the pairing id for `/v1/grants` and `/v1/grants/devices`.
+  When `--local-listen-port` is set, `ready` also includes `localUrls`
+  (`["turn:127.0.0.1:<port>?transport=udp","turn:127.0.0.1:<port>?transport=tcp"]`)
+  for the host's own client when `--bind` routes through a tunnel (for example
+  macOS Proton VPN `utun`, where same-host traffic to `--bind` leaves down the
+  tunnel instead of loopback). All authentication and peer rules stay identical,
+  and guest `/v1/credentials` answers never contain `localUrls`.
 - `control` is printed when the number of connected control relays changes
   between none and some. Until the first such line, guests cannot reach the
   node.
@@ -2331,6 +2552,7 @@ signed-request, body, rate and seal rules of the
 | Path | Signer | Notes |
 |---|---|---|
 | `/v1/grants` | The trusted pairing key | Answer adds `node`, the standard card; `endpoint` is the `spry:` endpoint |
+| `/v1/grants/remove` | The trusted pairing key | Drops the grant and its registered keys; `{"removed":true}`, also for a grant already gone |
 | `/v1/grants/devices` | The trusted pairing key | Registration and sealing, unchanged |
 | `/v1/grants/vouch` | A confirmed key on the grant | Unchanged |
 | `/v1/credentials` | A registered or vouched key | Answer carries exactly the two `turn:` URLs above and adds `node` |
@@ -2341,11 +2563,31 @@ them; paths outside the control allowlist are never opened at all. Because every
 nobody redeems a grant until the pairing key registers keys on it, the host
 app's own key included. A refused answer carries no card.
 
-To stop sharing a room, the host removes every registered key with
-`/v1/grants/devices`; the sealed grant then refuses every redemption, and
-issued credentials lapse within five minutes. `/v1/grants/remove` is not a
-`spry:` control path, so the grant itself stays until it expires 30 days
-after its last renewal.
+To stop sharing a room, the host removes the grant with `/v1/grants/remove`.
+The relay withdraws all issued logins for that grant before acknowledging
+the removal. Removing a key with `/v1/grants/devices` withdraws only that
+device's logins in the room. Adding it back requires a fresh login. Other
+rooms continue. The relay checks both forwarding directions and authenticated
+requests against this live state. It cannot recall data already sent.
+Idle allocations are reclaimed on the next change scan, with a 50 ms
+fallback while the host keeps polling.
+
+Each login lasts at most five minutes and ends by the device lease deadline.
+The in-memory list holds up to 16,384 issued logins. At capacity the node
+refuses new logins with 429 after reclaiming expired entries. A full restart
+keeps the saved grants and registered keys but requires new logins. A
+port-mapping restart in the same process keeps the list.
+
+Version 0.5.3 stops new redemptions but existing logins can last up to
+five minutes. A node that predates the removal path answers 404 `{"error":"Not
+found."}` and keeps the grant until it expires 30 days after its last
+renewal. Against such a node the host can still remove every registered key
+with `/v1/grants/devices`, so the sealed grant refuses every redemption.
+
+Refusals over `spry:` carry the same `code` as over HTTP: see the
+[API reference](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#room-grant-paths) for `pairing-unknown`,
+`grant-other-pairing` and `grants-full`. The reply body round-trips for every
+status, so the code reaches the host.
 
 ## The `spry-standard-v1` node card
 
@@ -2619,7 +2861,7 @@ The same lifetime rules apply: one reader thread loops on `nextLine` until it
 returns an empty array, the person's Stop calls `stop`, and `free` follows
 once the reader has finished. Never use a handle after `free`.
 
-The shim is written by hand against the JNI function table (nine entries,
+The shim is written by hand against the JNI function table (ten entries,
 their indices checked against the NDK's `jni.h`), with no binding crate or
 generator, following ForgeSworn's ferrule decision. It never calls back into
 Java, so no class, method or field is looked up from native code.
@@ -2780,13 +3022,42 @@ reconnect, sustained media and performance remain separate acceptance gates.
 
 Many home routers have no NAT loopback: what the host sends to its own public
 address never comes back. Traffic between two allocations on the same relay
-therefore stays on the host. A packet for a live allocation's advertised
-address goes to that allocation's local socket, and the receiver sees it as
-coming from the sender's advertised address when it holds a permission for
-the advertised IP. Policy and permissions are still checked against the
-advertised address, and no other destination is rewritten, so a host's own
-device can use its relay to reach a guest on the same relay without the
-relay ever forwarding to a private address.
+therefore stays on the host: packets addressed to a live allocation's
+advertised or local relay address are delivered directly inside the server
+process instead of calling `send_to` on the local relay IP (since
+point-to-point macOS `utun` VPN interfaces route local-IP packets back down the
+tunnel rather than through loopback). The receiver sees them as coming from the
+sender's advertised address when it holds a permission for the advertised IP.
+Policy, permissions and both per-allocation and aggregate bandwidth budgets are
+still checked, and no other destination is rewritten, so a host's own device can
+use its relay to reach a guest on the same relay without the relay ever
+forwarding to a private address.
+
+A bounded test behind Proton VPN on macOS (`utun`) confirmed that its NAT-PMP
+gateway can grant and renew three distinct translated public ports (one matched
+UDP/TCP listener port plus two UDP allocation ports) and deliver external
+traffic to the listener and allocation ports. That gateway SNATs inbound
+internet packets arriving on the tunnel interface to its own tunnel gateway
+address (`10.2.0.1`), which `spry-turn` rejects with 403 Forbidden as private
+peer space. Relay-to-relay forwarding between allocations on the same relay
+succeeded end to end across the internet over UDP and TCP, whereas
+direct-peer-to-relay permissions fail closed on that route. This bounded
+observation does not establish sustained renewal, VPN reconnect, sleep/wake or
+kill-switch behaviour.
+
+In `v0.5.6`, `spry-node supervised --map-ports --gateway 10.2.0.1` on the same
+macOS `utun` setup acquired four Proton NAT-PMP allocation ports plus two
+listener ports, served the encrypted `spry:` control channel, and sustained
+70-second KithMoot WebRTC calls between external guests over UDP and TCP across
+Proton's 60-second lease renewal boundary. On macOS, however, a host route
+sends same-host packets addressed to the tunnel IP (`10.2.0.2`) down `utun`
+rather than through loopback, and Proton does not hairpin outbound tunnel
+packets back to its exit IP. Configuring `--local-listen` / `--local-listen-port`
+opens an optional loopback (`127.0.0.1`) client listener for the host app while
+keeping `allow_loopback_peers` disabled and keeping guest `urls` purely public;
+same-host traffic bridges to external guests via in-process own-allocation
+hairpinning. VPN disconnect/reconnect, sleep/wake and Android checks remain
+separate gates.
 The current public Nostr advert format and private ULA access profile also need
 explicit compatible adapters before describing a dynamic desktop endpoint.
 
@@ -3221,6 +3492,358 @@ physical GrapheneOS calls, long-lived refresh/credential renewal and
 independent security review remain separate gates. Archy and Sapflow
 integration follow standalone qualification; no publisher-operated service
 is added by this work.
+
+---
+
+## Source: Portable relay comparison
+
+Canonical source: [docs/portable-performance.md](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md)
+
+# Portable relay comparison, 20 December 2026
+
+At **512 allocations with live access checks** on an M4 Max, CPU time per
+verified forward fell by **47.5% for UDP and 43.3% for TCP**. Median paired
+delivery rates rose 42.4% and 55.3% respectively. Each of the eight pairs
+delivered more packets per second with less CPU per packet and lower p99
+round-trip time. These are generated loopback workloads. They cannot
+establish a call limit or a general improvement in jitter.
+
+The first comparison and the follow-up used the same 0.5.3 baseline and
+loader. The follow-up also changes TLS storage and writes. The M4 results
+below cover the updated code unless marked otherwise. The earlier M1
+results remain separate.
+
+## What changed
+
+- The keeper and supervised relay now publish login changes to the forwarding
+  loop. It checks each payload and authenticated request against the live
+  authoriser. Idle allocations are scanned after a notification or on a
+  50 ms deadline. A host supplying a callback without a change flag keeps
+  the original per-poll scan.
+- Transport gauges update on allocation and removal. Reading them costs
+  the same regardless of the number of active allocations.
+- Newly accepted streams have zero application buffer capacity until first
+  use. The previous pair of 4 KiB reservations cost 4 MiB of capacity across
+  512 idle connections. Socket, connection and TLS state still consume memory.
+- In the follow-up, only TLS connections allocate a rustls connection.
+  The optional field in a TCP table entry went from 1,168 to 8 bytes on
+  this arm64 build. A TLS connection pays for a separate allocation.
+  When no plaintext is waiting, rustls accepts replies directly and Spry
+  queues only the suffix it could not accept. The queue limits still apply.
+- A busy UDP or accept socket yields after 32 attempts. Pending work resumes
+  on the next poll even if the operating system sends no new readiness event.
+- No assembly, new dependency, protocol change or higher resource limit is
+  required by the forwarding loop.
+
+## M4 Max results
+
+Each number is the median of the percentage changes within matched pairs.
+CPU is server CPU time per verified forward. RSS is server resident memory
+while allocations remain open. RTT is the round-trip time during load.
+Higher delivery rates and lower CPU, RSS and RTT are preferable. Controls
+ran the same baseline executable twice. Each profile used four pairs,
+except the 16-client TLS rows with eight. The links for these TLS rows
+open the first of four blocks.
+
+| Client transport and host | Allocations | Bytes × window | Packets/s | CPU | RSS | RTT p50 | RTT p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [UDP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/streams/udp-512-policy.json) | 512 | 160 × 1 | +42.4% | −47.5% | +1.2% | −39.8% | −23.7% |
+| [TCP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/streams/tcp-512-policy.json) | 512 | 160 × 1 | +55.3% | −43.3% | −44.9% | −26.8% | −25.5% |
+| [UDP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/udp-128-policy.json) | 128 | 160 × 1 | +19.0% | −21.5% | +2.4% | −18.4% | −11.6% |
+| [TCP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/tcp-128-policy.json) | 128 | 1200 × 8 | +1.9% | −2.1% | −22.2% | −0.1% | −13.3% |
+| [TCP, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/streams/tcp-512.json) | 512 | 1200 × 1 | +1.2% | −1.2% | −35.5% | +0.3% | +1.6% |
+| [TCP, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/tcp-128.json) | 128 | 160 × 1 | +7.3% | −6.5% | −26.2% | −8.8% | −3.0% |
+| [UDP, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/udp-128.json) | 128 | 1200 × 8 | +4.2% | −4.1% | −1.2% | −3.8% | −1.7% |
+| [TLS, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/streams/tls-256.json) | 256 | 1200 × 1 | −0.7% | −0.1% | −20.1% | +1.9% | +2.0% |
+| [TLS, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/final-tls/tls-16-1-candidate.json) | 16 | 160 × 1 | +0.3% | −0.2% | −4.2% | 0.0% | +0.7% |
+| [TLS, control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/final-tls/tls-16-1-parent.json) | 16 | 160 × 1 | +0.2% | −0.5% | +1.1% | −0.6% | −2.1% |
+| [TCP, live policy control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/tcp-128-control.json) | 128 | 1200 × 8 | +1.0% | −1.2% | +3.7% | −0.5% | −0.6% |
+| [UDP, standalone control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/udp-128-control.json) | 128 | 1200 × 8 | −1.7% | +1.7% | +1.2% | −0.8% | −0.4% |
+
+At 512 live-policy allocations the median loaded RSS readings were 10.21
+and 5.62 MiB for TCP and 3.95 and 3.98 MiB for UDP. At 256 standalone TLS
+allocations they were 12.54 and 9.99 MiB. RSS excludes kernel socket memory.
+These absolute medians can differ from the within-pair ratios.
+
+The 29.3% TLS slowdown in the original busy M1 comparison did not repeat
+on the M4. Even the [initial candidate](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/initial-tls/tls-16-1-candidate.json)
+measured +0.4% median delivery rate alongside a
+[control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/initial-tls/tls-16-1-parent.json)
+of 0.0%. The updated build's first two pairs were 31.9% and 27.2% slower,
+and the other six ranged from −5.2% to +8.6%. All eight used less memory.
+There is no clear TLS throughput win or evidence that the storage changes
+fixed the earlier timing result.
+
+The same arm64 executables ran on both Macs. Their SHA-256 hashes were
+checked before and after the M4 run. The M4 had 16 logical CPUs. The
+[host samples](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/host.json) record the second
+CPU reading from `top -l 2 -s 1 -n 0` before each comparison file and
+at the end of the main run. Idle CPU ranged from 40.6% to 83.4% with
+a median of 77.9%. Other workloads continued throughout.
+
+### Paced traffic on the M4
+
+Each row covers four pairs. For each allocation, the loader recorded the
+absolute difference between consecutive RTTs. The p99 of those changes
+includes client scheduling, the echo and both relay directions. It cannot
+measure one-way RTP jitter. A missed slot means the loader started at
+least one interval late. It still sent and checked the packet. The last
+column shows whether every run missed at most 1% of slots.
+
+| Transport and allocations | Round trips/s | RTT p99 | RTT change p99 | Late baseline | Late candidate | Within 1% |
+|---|---:|---:|---:|---:|---:|---|
+| [UDP 2, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/paced/udp-policy-final.json) | 100 | −29.0% | −30.9% | 3/3200 | 1/3200 | Yes |
+| [TLS 2](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/paced/tls-plain-final.json) | 100 | +15.3% | +29.9% | 2/3200 | 3/3200 | Yes |
+| [TLS 2, control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/paced/tls-plain-parent.json) | 100 | +2.1% | −7.5% | 0/3200 | 2/3200 | Yes |
+| [TLS 2, repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/tls-repeat/tls-2-1-final.json) | 100 | +1.5% | +20.4% | 6/3200 | 9/3200 | Yes |
+| [TLS 2, repeat control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/tls-repeat/tls-2-1-parent.json) | 100 | +29.5% | +42.0% | 7/3200 | 15/3200 | No |
+| [UDP 8, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/udp-8-paced.json) | 400 | −25.7% | −31.3% | 360/9600 | 251/9600 | No |
+| [TLS 16](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/streams/tls-16-paced.json) | 400 | −24.8% | −24.8% | 437/9600 | 351/9600 | No |
+| [UDP 32, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/smaller/udp-32-paced.json) | 2000 | +6.1% | +5.2% | 34/32000 | 2028/32000 | No |
+| [UDP 32, repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/udp-repeat/udp-32-1-final.json) | 2000 | −11.5% | −18.8% | 1687/32000 | 1538/32000 | No |
+| [UDP 32, repeat control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/m4/udp-repeat/udp-32-1-parent.json) | 2000 | +43.5% | +35.0% | 931/32000 | 2028/32000 | No |
+
+With two allocations at 50 round trips/s each, round-trip variation fell
+for UDP and rose for TLS on both TLS comparisons. The repeated control
+varied more than either TLS result. Treat the TLS increase as unresolved.
+At 2,000 round trips/s, one candidate run accounted for 1,986 of the initial
+2,028 late sends. The repeat interleaved comparison and control in two
+blocks, with the control first in block two. Both missed too many slots
+to attribute that delay to the relay. Links for repeats open block one.
+
+## Initial M1 comparison
+
+Each percentage is the median of eight within-pair changes from the baseline
+across two independent passes. Both used byte-identical binaries for each
+role. The first link in each row opens the first pass. The second opens
+the repeat.
+Higher delivery rates and lower CPU, resident memory (RSS) and round-trip
+times (RTT) are desirable. CPU is measured per verified packet forwarded.
+RSS is measured while all allocations are still open. The two controls ran
+the **same baseline executable** on both sides.
+
+| Client transport and host | Allocations | Bytes × window | Packets/s | CPU | RSS | RTT p50 | RTT p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [UDP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/udp-512-policy.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/udp-512-policy.json) | 512 | 160 × 1 | +58.7% | −58.2% | −3.6% | −47.9% | −57.8% |
+| [TCP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tcp-512-policy.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/tcp-512-policy.json) | 512 | 160 × 1 | +51.5% | −55.3% | −36.9% | −45.1% | −16.7% |
+| [UDP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/udp-128-policy.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/udp-128-policy.json) | 128 | 160 × 1 | +9.2% | −27.5% | 0.0% | −11.4% | −0.1% |
+| [TCP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tcp-128-policy.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/tcp-128-policy.json) | 128 | 1200 × 8 | −11.9% | −4.2% | −19.7% | +4.9% | +41.2% |
+| [TCP, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tcp-128.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/tcp-128.json) | 128 | 160 × 1 | +0.7% | +1.1% | −23.7% | +2.9% | +4.6% |
+| [UDP, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/udp-128.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/udp-128.json) | 128 | 1200 × 8 | −15.9% | +4.7% | 0.0% | −5.2% | +61.4% |
+| [TLS, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tls-16.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/tls-16.json) | 16 | 160 × 1 | −29.3% | +14.3% | −1.3% | +30.3% | +55.0% |
+| [TCP, live policy control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tcp-128-control.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/tcp-128-control.json) | 128 | 1200 × 8 | −22.1% | +12.6% | −1.1% | +11.1% | +75.2% |
+| [UDP, standalone control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/udp-128-control.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/udp-128-control.json) | 128 | 1200 × 8 | −1.0% | +6.2% | 0.0% | +8.2% | +22.9% |
+
+At 512 allocations, the two passes measured UDP throughput gains of 63.6%
+and 48.9% and TCP gains of 58.4% and 34.3%. CPU cost per packet fell by
+48.5–64.6% across the eight UDP pairs and 42.8–61.1% across the eight TCP
+pairs. TCP loaded RSS fell in all eight pairs. UDP peak sampled RSS rose
+4.4% on the median despite a lower loaded reading.
+
+The host was busy. One-minute load averages sampled around the runs ranged
+from 11.4 to 30.0. The same TCP candidate with 128 allocations ranged from
+22,862 to 233,589 packets/s. The same-build TCP control showed an apparent
+22.1% slowdown. Standalone UDP throughput moved from −41.9% on the first
+pass to +35.3% on the repeat. These controls illustrate variability without
+ruling out regressions.
+
+### Checking the earlier TLS slowdown
+
+The 16-client TLS workload delivered 28.3% fewer packets per second in the
+first pass and 29.3% fewer on repeat. It was slower in seven of eight pairs.
+A separate [shorter comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tls-16-short.json)
+used eight pairs with a one-second and 5,000 round-trip floor. It showed
+6.6% lower throughput and 5.8% higher CPU per forward. Its
+[same-build control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/tls-16-short-control.json)
+showed a 9.3% apparent throughput gain.
+
+The [interleaved repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/initial-tls/tls-16-1-candidate.json)
+and [control](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/initial-tls/tls-16-1-parent.json) used the
+same executable hashes and the original three-second and 50,000 round-trip
+floors. Each block contained two comparisons and two identical-baseline
+pairs. Blocks one and three started with the comparison, two and four
+with the control. The candidate's median throughput change was +3.1%
+and CPU per forward changed by +0.2%. RTT p99 rose 38.2%. The control
+alone produced +22.7% throughput and −31.1% RTT p99. The initial slowdown
+did not repeat consistently. These results cannot exclude a regression.
+
+### Paced UDP and variation
+
+A single worker used an absolute send schedule and window one. For each
+allocation the loader recorded the absolute difference between consecutive
+RTTs. The p99 of those changes includes client and echo scheduling and both
+relay directions. It cannot measure one-way RTP jitter.
+
+| Live policy, 160 bytes | Target round trips/s | CPU | RTT p99 | RTT change p99 | Missed slots, baseline | Missed slots, candidate |
+|---|---:|---:|---:|---:|---:|---:|
+| [8 allocations](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/udp-8-paced.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/udp-8-paced.json) | 400 | −3.0% | +42.6% | +71.4% | 821 / 19,200 | 1,405 / 19,200 |
+| [32 allocations](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/udp-32-paced.json) · [repeat](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/repeat/udp-32-paced.json) | 2,000 | −9.8% | −19.4% | −23.9% | 28,362 / 64,000 | 28,388 / 64,000 |
+
+A slot counts as missed when dispatch was at least one interval late.
+The loader still sent and verified each packet. Both profiles missed too
+many deadlines for a reliable fixed-rate comparison. The raw records
+include schedule-to-completion p99 and dispatch lateness.
+
+## Stream follow-up
+
+Four short exploratory comparisons
+isolated the storage and write changes against the initial candidate. Each
+used four pairs, 1,200-byte packets, window one, at least one second and
+6,000 round trips. [Moving TLS state out of the table](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/pilots/candidate-boxed-tcp-512.json) reduced loaded RSS
+in all four plain TCP pairs at 512 allocations, with a median change of
+−9.0%. TCP throughput fell 38.6% in that short trial. At 256 TLS
+allocations the [same storage change](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/pilots/candidate-boxed-tls-256.json) raised loaded RSS by 3.7%. The
+[direct write](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/pilots/candidate-direct-tls-256.json) on its own reduced loaded RSS by 2.3%. [Together](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/pilots/candidate-both-tls-256.json) they raised
+loaded RSS by 2.6% and reduced peak sampled RSS by 4.3%. Some runs ended
+before the first latency sample. These exploratory builds precede final
+formatting. Use the longer comparisons against 0.5.3 for the current code.
+
+### M1 after both changes
+
+These are the medians of four pairs for each larger population and eight
+for each 16-client TLS comparison. Each used a window of one. The TLS
+links open the first of the four interleaved blocks for that arm.
+
+| Client transport and host | Allocations | Bytes | Packets/s | CPU | RSS | RTT p50 | RTT p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [UDP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/udp-512-policy.json) | 512 | 160 | +112.0% | −60.3% | +2.0% | −45.8% | −53.7% |
+| [TCP, live policy](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/tcp-512-policy.json) | 512 | 160 | +63.4% | −54.6% | −52.3% | −21.0% | −6.6% |
+| [TCP, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/tcp-512.json) | 512 | 1200 | +54.6% | +2.3% | −36.8% | −37.4% | −81.1% |
+| [TLS, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/tls-256.json) | 256 | 1200 | +2.1% | −1.3% | −19.3% | +7.9% | +25.1% |
+| [TLS, standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/tls-check/tls-16-1-candidate.json) | 16 | 160 | +6.5% | −5.4% | −4.5% | −8.7% | −0.1% |
+| [TLS, identical baseline](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/tls-check/tls-16-1-parent.json) | 16 | 160 | −13.6% | +4.9% | +2.2% | +6.8% | +18.1% |
+
+The host was still busy. One UDP pair measured +541% throughput, and
+individual TLS throughput changes at 16 clients ranged from −15% to
++183%. The measured CPU cost per forward fell in every live-policy pair,
+and every 512-client TCP or 256-client TLS pair had lower loaded RSS.
+The [paced TLS run](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/tls-16-paced.json)
+missed 2,213 of 9,600 sends on the baseline and 1,719 on the candidate at
+400 round trips/s. These misses preclude a fixed-rate timing claim.
+
+## Reproduce
+
+Use the v0.5.4 checkout with its Git history. The baseline is
+`836332bf714eb4a878fb89737cad0fb3943a50b0`. The measured revision is
+`d5d5985ed83b928827dc274b406833098e92d484`, before the release version bump. The measurement harness uses POSIX process accounting
+on macOS or Linux, Python 3, Git, tar, OpenSSL and a native Rust toolchain.
+The relay itself has no new platform requirements.
+
+```sh
+python3 -B scripts/portable-matrix.py --recorded --tls-check --output .local/final-tls
+python3 -B scripts/portable-matrix.py --recorded --stream-check --output .local/final-streams
+python3 -B scripts/portable-matrix.py --recorded --smaller --output .local/smaller
+python3 -B scripts/portable-matrix.py --recorded --low-rate --output .local/low-rate
+python3 -B scripts/portable-matrix.py --recorded --paced-check --output .local/paced-check
+python3 -B scripts/compare-pair.py summary .local/paced-check/udp-32-*-final.json
+python3 -B scripts/compare-pair.py summary .local/final-tls/*-candidate.json
+python3 -B scripts/compare-pair.py summary .local/final-tls/*-parent.json
+python3 -B scripts/portable-matrix.py --initial --output .local/portable-run
+python3 -B scripts/portable-matrix.py --initial --output .local/portable-repeat
+python3 -B scripts/portable-matrix.py --initial --short-tls --output .local/portable-short-tls
+python3 -B scripts/portable-matrix.py --initial --tls-check --output .local/initial-tls
+python3 -B scripts/compare-pair.py summary .local/portable-run/tcp-512-policy.json .local/portable-repeat/tcp-512-policy.json
+cargo test --locked -p spry-turn --features tls --lib
+cargo test --locked -p spry-service --lib node_profile
+cargo test --locked -p spry-service --test supervised a_supervised_node_answers_room_grants
+```
+
+The [matrix runner](https://github.com/forgesworn/spry-turn/blob/main/scripts/portable-matrix.py) refuses to overwrite an
+existing output directory. The optional `--initial` flag applies a
+[small patch](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/initial.patch) to the temporary
+release sources only and checks the result against the original source
+hash. Use `--recorded` for the final measured version. Omit both source
+flags to compare the working tree with the baseline. The runner prepares
+both source trees in temporary storage, reuses the checkout's Cargo target
+and builds both relays with locked release settings and TLS. An initial
+reproduction attempt stopped before measurement when Cargo reused one
+executable for both revisions. Fresh extraction times force each rebuild.
+The runner still refuses identical parent and candidate binaries. The baseline host
+uses the same [loopback fixture](https://github.com/forgesworn/spry-turn/blob/main/examples/profile_server.rs) with the
+new notification call omitted. Source IDs hash the Cargo manifest and lock,
+sorted relay Rust sources excluding test modules, the respective fixture
+and the common [loader](https://github.com/forgesworn/spry-turn/blob/main/examples/load.rs). Binary hashes and
+architectures are in each receipt. Rust 1.94.1 on Apple M1 macOS arm64
+built all the executables without CPU-specific tuning flags. The M4 ran
+the same builds from temporary storage. Its smaller workload group
+omitted the 512-client and TLS rows already covered by the other groups.
+
+The live-policy fixture uses generated usernames, a read-locked map, expiry
+checks and a metrics read after each poll. It isolates forwarding with a
+stable policy. It excludes signalling, credential issuance, membership
+changes and network impairment. In particular the baseline measures the
+cost of an existing embedding authoriser. Supervised 0.5.3 itself lacked
+immediate revocation.
+
+The [comparison script](https://github.com/forgesworn/spry-turn/blob/main/scripts/compare-pair.py) alternates AB, BA, AB,
+BA. The main closed-loop profiles use four workers for at least three
+seconds and at least 50,000 round trips. The 512-allocation live-policy
+and 256-allocation TLS profiles use a floor of 30,000. Loaded RTT
+samples every 64th packet per allocation. Paced runs observe every trip.
+Each worker retains at most 4,096 samples per distribution. The client
+leg uses the indicated transport and the peer leg uses UDP. The server's
+CPU time includes startup, allocation, warm-up, probes and inspection.
+Its denominator includes verified forwards in both directions during
+warm-up, the 2,000 preliminary round trips and measured traffic. Process
+RSS excludes kernel socket memory. Peak RSS is sampled at 50 ms intervals.
+
+The `summary` command checks the delivery counts, pair order, TLS
+negotiation, build identities and workload before pooling the ratios.
+It reports unavailable percentages for missing latency samples or zero
+denominators. A paced comparison is diagnostic if any run misses more
+than 1% of its slots, the threshold used in the sparse TCP qualification.
+
+Across the initial matrices, controls, pilots and follow-ups, 568 socket
+runs verified 126,788,234 forwards including warm-up and probes. The M4
+accounted for 72,262,250 of them across 224 runs. No loader recorded a
+sequence or payload error. Loopback delivery cannot
+establish WAN behaviour or performance on Windows, Linux or Android.
+
+## Reliability checks
+
+The separate [stress run](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/stress.json) made
+7,897 allocations over 987 churn rounds with eight relay ports. It checked
+credential expiry and replacement, slow clients, a seeded loss and delay
+proxy, and recovery after 10,000 control requests. Open descriptors returned
+to nine. The 60-second churn phase is too short to establish long-term
+memory stability. Run it after the matrix with a fresh output path.
+The [updated build](https://github.com/forgesworn/spry-turn/blob/main/docs/evidence/portable-20261220/final/stress.json) passed
+a 15-second churn phase with 2,129 allocations and returned to nine
+descriptors. Both stress runs include deliberate packet loss in the
+impaired-network phase, separate from the throughput counts above.
+
+```sh
+python3 -B tests/stress.py --tls --seconds 60 --output .local/portable-stress.json
+python3 -B tests/interop.py --tls
+python3 -B tests/browser.py --tls --relay-ports 49160:49191
+```
+
+The supervised integration test uses two rooms on one device. It verifies
+traffic before removal, rejection of the cached login and reuse of the
+released port while the second room still forwards. Unit tests cover
+same-second device readmission, vouch expiry, the login cap and removal
+during a router mapping change. The socket tests also exercise a quiet
+stream alongside a busy UDP listener and peer returns after a forced yield.
+
+## Platform checks
+
+| Target | Local evidence |
+|---|---|
+| macOS arm64 | 348 all-feature Rust tests passed, one host-route test ignored. Minimal and TLS-only suites passed. All 42 independent socket tests passed. Chromium relayed generated audio, video and data over UDP, TCP and TLS. |
+| Linux x86-64 and arm64 | Both TLS-enabled executables cross-built with Cargo Zigbuild. |
+| Windows x64 | Both TLS-enabled executables cross-built for the GNU target. The MSVC release target still needs its native CI run. |
+| Android arm64-v8a and x86_64 | The release-FFI build with NDK 27.1.12297006 passed C and JNI export, dependency and 16 KiB alignment checks on both ABIs. |
+| WebAssembly | The codec ran in Node and reused one million packets without memory growth. |
+
+One Python fixture test for a child that writes a partial startup line took
+4.81 seconds on the busy M1, exceeding its four-second limit. The full
+42-test suite then passed unchanged. The TLS socket test forces a blocked
+writer and a partial write, checks the queued suffix, then verifies byte
+order after the client starts reading again.
+
+The Linux, Windows and Android checks cover compilation and binary format.
+Runtime testing on those targets and a quiet-host network comparison
+remain open. No dependency manifest or lockfile changed.
 
 ---
 
@@ -4320,6 +4943,229 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
 
 # Changelog
 
+## Unreleased
+
+- Add `SPRY_LIVE_REVOCATION=true` for a standalone standard relay. Removing a
+  grant or a pairing then ends its issued logins and active allocations at once
+  instead of within five minutes. It is off by default and refused with public
+  mode, `SPRY_PAIRING_KEY` and the private mesh. See
+  [standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md#stop-forwarding-when-access-is-removed).
+- Let a paired app ask the relay owner to confirm access with a short-lived
+  eight-digit code, through `/v1/pairings/check-owner` and `/v1/owner/confirm`.
+  The public status gains `ownerCheck` and `liveRevocation`.
+- Stop the relay test suite failing on busy hosts. A test that started a child
+  process briefly shared its open sockets with it, so a port another test had
+  just closed was still in use. Such tests no longer overlap, there or in the
+  service suites, and the connection table tests open fewer sockets. The change
+  of test ports in 0.5.8 did not cure this.
+
+## 0.5.8 (25 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+Before upgrading: a client can no longer reach a UDP service on one of the
+relay host's own public addresses through the relay, and building from source
+needs Rust 1.87.
+
+- Refuse a peer on one of the relay host's own public addresses. A host with
+  several public addresses has some that are neither its relay address nor in
+  a refused range, and a permission for one let a client with valid
+  credentials reach the host's own UDP services. CreatePermission and
+  ChannelBind now answer 403 for any public address the host would deliver to
+  itself, found by one routing lookup that sends nothing. A lookup that
+  cannot be made, for instance with no descriptor left, refuses the address.
+  This is on by default with no option. The relay and advertised addresses
+  keep their existing rule: live allocations' ports only.
+- Serve a renewed TLS certificate without a restart. `spry-turn serve` reads
+  `--tls-cert` and `--tls-key` again within five seconds of a change, and the
+  embedded relay of `spry-node` when a connection arrives. New connections get
+  the new certificate and open ones are untouched. Files that do not load or
+  match are refused and the previous certificate stays in use. Library hosts
+  get the same from `tls::CertificateFiles`.
+- Add `spry-turn serve --stats-interval SECONDS`, off by default: one stderr
+  line of the aggregate `relay_metrics()` counters at that interval, with no
+  address, username or peer.
+- Count allocations for each credential as they are made and removed. An
+  Allocate no longer scans every allocation for expired leases and the
+  caller's total; expired leases are still dropped before a quota or a relay
+  port is refused.
+- `allowed_external_ip` now refuses IPv4 loopback itself. Peer decisions do
+  not change: loopback was already settled before that rule is reached.
+- Move the peer address policy into `turn::policy` as functions of the
+  configuration and live relay ports, with one path for permissions and peers,
+  and the slot tables and allocation store into their own module.
+- Pin the compiler in `rust-toolchain.toml` (now 1.101.0), so local builds, CI
+  and released executables use one version, and let Dependabot propose its
+  updates.
+- Raise the minimum Rust version from 1.85 to 1.87. The RustCrypto update below
+  brings in `ctutils`, and every release of it with the fix for
+  RUSTSEC-2026-0385 needs 1.87.
+- Add four fuzz targets: the peer policy against a separate address table,
+  authenticated requests with relaying and lease expiry through the relay's
+  own handler, TCP stream framing against a reference reading, and the pairing
+  and access authority. CI runs all seven targets in one job, and a weekly
+  workflow runs each for ten minutes with a seed that changes every run.
+- TLS configurations name their crypto provider, in `tls::provider()`, instead
+  of using the builder that rustls 0.23.49 deprecates. The provider is still
+  *ring*, which rustls now marks deprecated for having no post-quantum key
+  exchange.
+- Move to the RustCrypto 0.11 generation: `hmac` 0.13.0, `hkdf` 0.13.0, and
+  `sha1`, `sha2` and `md-5` 0.11.0. HMAC keys are set through `KeyInit`.
+- Group major cargo updates by dependency across the root and fuzz lockfiles.
+  Ungrouped, each updated one directory and left `fuzz/Cargo.lock` behind,
+  which failed every fuzz job.
+- Name the RustCrypto and serde crates in full in the Dependabot groups. The
+  `chacha20*` wildcard ranked below the group for minor updates, so `chacha20`
+  was proposed apart from the crates it moves with.
+- Dependencies: `base64` 0.23.1, `getrandom` 0.4.4 and `chacha20` 0.10.2, in
+  the workspace and fuzz lockfiles together, and the minor updates in #114,
+  among them `rustls` 0.23.49 and `tokio` 1.55.0. `THIRD_PARTY_LICENSES.txt` is
+  regenerated for all of them.
+- Tests that reserve a port for a relay or service to bind keep it outside the
+  ephemeral range, where a parallel test could take it first.
+
+## 0.5.7 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+- Add an opt-in loopback client listener (`Config.local_listen`, `--local-listen`
+  on `spry-turn serve`, and `--local-listen-port` / `ready.localUrls` on
+  `spry-node supervised`) for same-host clients when `--bind` routes through a
+  VPN tunnel such as macOS `utun`. Guest `/v1/credentials` answers stay
+  strictly public, `allow_loopback_peers` stays disabled, and same-host clients
+  bridge to remote peers via in-process own-allocation hairpinning.
+- Qualify `spry-node supervised --map-ports --gateway 10.2.0.1` over live
+  Proton VPN `utun6` (4 allocation plus 2 listener NAT-PMP ports, encrypted
+  `spry:` control over TLS and SOCKS5, and 76 s lease renewal soak) and
+  cross-network KithMoot WebRTC calls (`m4` outside Proton <-> `m4` and `m4`
+  outside Proton <-> same-host `M1` via `ready.localUrls`, over UDP and TCP
+  plus 70 s sustained renewal survival).
+
+## 0.5.6 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`) and
+sustained WAN reconnect, TLS-over-tunnel, sleep/wake and home-router checks
+remain open.
+
+- Deliver own-allocation relay-to-relay traffic directly inside `Server` instead
+  of calling UDP `send_to` on `config.relay_ip`. Point-to-point macOS `utun` VPN
+  interfaces route local-IP packets back down the tunnel rather than loopback;
+  in-process delivery still enforces permissions, dynamic peer policy and both
+  per-allocation and aggregate bandwidth caps.
+- Record bounded Proton VPN NAT-PMP and WAN relay-to-relay verification
+  findings in [Explicit allocation port mappings](https://github.com/forgesworn/spry-turn/blob/main/docs/mapped-ports.md), and
+  confirm quiet-host Apple M4 Max UDP parity against `0.5.4`.
+
+## 0.5.5 (23 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; performance figures
+come from local loopback measurements rather than WAN or real-device calls.
+
+- Decline standalone unauthenticated STUN Binding lookups with 403 on the
+  paired TURN profile (`Server::disable_standalone_binding`) while keeping
+  authenticated allocations and ICE checks working.
+- Guard empty writes against null copies in `spry_relay_next_line` and clear
+  pending JVM exceptions and oversized UTF strings at every JNI entry point.
+- Ignore port zero in `CreatePermission` per RFC 5766 / RFC 8656 while still
+  enforcing own-IP and bridge isolation.
+- Harden `spry-portmap` mapping ledgers with single-write atomic `upsert`,
+  `0o600` private regular-file checks, directory syncing and unique temp files.
+- Add `Server::waker` (`WakeHandle`) so idle relays, mesh forwarders and port
+  mappers block until woken instead of spinning on 20 ms to 500 ms timers.
+- Speed up the safe-Rust packet forwarding paths: 64-bit sub-second token
+  refills, generation-tagged connection slots, slot-indexed allocation lookups,
+  SplitMix64 Data-indication transaction IDs, cached static channel policies,
+  single per-poll clock capture, direct immediate plain-TCP socket writes and
+  zero-copy aligned stream reads.
+
+## 0.5.4 (20 December 2026)
+
+This MIT prerelease improves forwarding with live access checks and ends
+supervised access when a host removes a device or room grant. See the
+[portable relay comparison](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md) for the measured
+loopback gains, memory costs and unresolved variation in paced TLS traffic.
+The release uses the existing native, Android and standalone image channels.
+
+- Supervised relays withdraw live room and device logins on removal.
+  A full restart requires new credentials. Existing grants survive.
+- Keeper and supervised hosts share one bounded login table and signal
+  changes to the relay. The relay still checks live access on every payload.
+- Allocate stream buffers on demand, read allocation counts in constant
+  time and limit work per busy socket so other clients and timers progress.
+- Keep TLS state out of plain TCP entries. Send replies straight to rustls
+  when possible and queue any remaining plaintext in order.
+- Allow a signed keeper status request to opt into version 2 metrics for
+  verified and unverified request refusals. Public status is unchanged.
+
+## 0.5.3 (19 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. A host paired over `spry:` can now
+end a room grant through the control channel, which the supervised relay
+answered 404 before, and three refusals carry a stable `code` beside their
+unchanged text. KithMoot needs the first so that stopping sharing a
+built-in call relay in a room takes effect. No qualification was run for
+this release, and it does not deploy a hosted relay.
+
+- Make `/v1/grants/remove` a `spry:` control path, in the standalone node
+  and in supervised mode, so a host can end a room grant it holds over the
+  control channel. Supervised mode answered it 404 before.
+- Add a stable `code` to three node refusals, beside the unchanged `error`
+  text: `pairing-unknown`, `grant-other-pairing` and `grants-full`, over
+  HTTP and over `spry:`. Other refusals carry none.
+- Public API change in `spry-access`: `Authority::handle` and
+  `Authority::handle_limited` now return `Result<Value, Refusal>`.
+  `Refusal(status, message, code)` is new, and `From<Refused>` converts a
+  plain refusal, so `?` still works on `Refused` results. An embedder that
+  matched `Refused(status, message)` on the answer matches
+  `Refusal(status, message, code)`; the `spry-ffi` crate is unaffected.
+- Regenerate `THIRD_PARTY_LICENSES.txt` for the locked dependency versions
+  (`serde` 1.0.230, `serde_json` 1.0.157, `pin-project-lite` 0.2.19). The
+  0.5.2 archives listed the versions before their updates; the licences are
+  the same.
+
+## 0.5.2 (18 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. It raises the per-address allowance
+for UDP requests without a nonce, so that devices behind one address keep
+their calls when their TURN logins renew together. In a seven-device test
+behind one address, 245 of 252 renewals kept their connection, against 196
+of 241 at the old allowance. It also moves `serde` off the yanked 1.0.229
+and `pin-project-lite` off the yanked 0.2.17. No qualification was run for
+this release, and it does not deploy a hosted relay.
+
+- Raise the per-address allowance for UDP requests that carry no nonce from
+  5 a second (burst 20) to 20 a second (burst 100), the verified per-address
+  rate. A browser sends such requests for every new TURN port it opens (one
+  per peer connection, per network and per ICE restart): its first Allocate,
+  retransmits, and STUN Binding requests from the same port, about three of
+  each per port in a KithMoot test. Renewals therefore arrive in bursts from
+  one address, and devices behind one address share the allowance, so the
+  excess was dropped silently and waited for the client's retransmits.
+  Behind a shared address, four times more first requests are now admitted
+  each second.
+- The most one address (IPv6: one /64) can have reflected at a spoofed victim
+  is now 20 challenges a second, burst 100, each 88 bytes plus the realm
+  (100 with the default realm). The challenge size is unchanged. The shared
+  budget for such requests, 2,000 a second (burst 2,000), is unchanged, so
+  the relay's total is unchanged. Nonce binding, authentication, the verified
+  budget and the per-allocation budgets are unchanged.
+- Only the two constants changed; the receive path is the same.
+- Dependencies: `serde` 1.0.230 and `serde_json` 1.0.157 (#95), and
+  `pin-project-lite` off the yanked 0.2.17 (#90).
+
 ## 0.5.1 (2 December 2026)
 
 Public MIT prerelease through the existing native executable, Android
@@ -4918,7 +5764,13 @@ coarse RSS samples do not prove absence of leaks or WAN acceptance.
 Python orchestrates independent test sockets and browser fixtures; the
 shipping server, library and socket load generator are Rust.
 
-For coverage-guided ASan parser/auth fuzzing:
+`rust-toolchain.toml` pins the compiler that CI and the released executables
+use; rustup installs it on first use. Dependabot proposes its updates. The
+minimum supported version is 1.87 and has its own CI job. The container
+image is built with the compiler image named in `Dockerfile`, pinned there by
+digest.
+
+For coverage-guided ASan fuzzing:
 
 ```sh
 rustup toolchain install nightly-2025-12-05 --profile minimal
@@ -4927,17 +5779,21 @@ python3 tests/fuzz.py --toolchain nightly-2025-12-05 --seconds 300 \
   --output .local/fuzz/receipt.json
 ```
 
-The isolated [fuzz target](https://github.com/forgesworn/spry-turn/blob/main/fuzz/README.md) has no effect on shipping
+The isolated [fuzz crate](https://github.com/forgesworn/spry-turn/blob/main/fuzz/README.md) has no effect on shipping
 dependencies and reuses the checkout's `target/`. Its corpus and logs stay
-under ignored `.local/fuzz/`. Pass `--target portmap` or `--target link` for
-the gateway-reply and Nostr-event parsers. CI runs a bounded 30-second
-campaign for each target; longer manual runs are separate evidence. Test the actual KithMoot application with
+under ignored `.local/fuzz/`. `--target` chooses one of seven targets:
+`wire` (the default), `portmap`, `link`, `policy`, `relay`, `stream` and
+`access`. CI runs a bounded 30-second campaign for each on every change, and
+the `fuzz` workflow runs each for ten minutes weekly with a new seed; longer
+manual runs are separate evidence. A fuzzer's log can quote an input that
+crashes a relay, so CI prints none of it: repeat a failing run locally with
+the same `--seed`. Test the actual KithMoot application with
 the [operator acceptance runner](https://github.com/forgesworn/spry-turn/blob/main/docs/kithmoot-acceptance.md).
 
 For WASM build and actual execution, use [the API commands](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#wasm-build).
 Run an appropriate credential/source scan before pushing; never suppress a
 finding without inspecting and resolving its cause. Current CI runs native
-checks and interop on Linux/macOS, the Rust suite on Windows, a Rust 1.85
+checks and interop on Linux/macOS, the Rust suite on Windows, a Rust 1.87
 build and the WASM codec build on Linux.
 
 Dependencies are pinned exactly, so the `audit` workflow checks all three
@@ -5084,6 +5940,28 @@ The local note includes partial primary-source checks dated 23 October
 investigatory powers; those additions may precede the linked public copy.
 `[P]` means primary text read in that note, not a settled application.
 `[U]` means an unresolved interpretation or application to this design.
+
+## Release scope on 20 December 2026
+
+This software review covers [the measured implementation](https://github.com/forgesworn/spry-turn/tree/d5d5985ed83b928827dc274b406833098e92d484)
+for v0.5.4. The original source manifest and line references below describe
+the October relay core. The distribution now also includes the standalone
+node, Android libraries and a standalone container image. The release and
+image workflows publish builds without deploying a running relay.
+
+The [node](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md) stores pairings and room grants for access to
+the operator's relay. In [supervised mode](https://github.com/forgesworn/spry-turn/blob/main/docs/supervised-mode.md) and the
+keeper profile, it also holds a bounded in-memory mapping from issued logins
+to grants and device keys for expiry and revocation. The packet loop checks
+a username. The host application still controls admission to its conversations.
+The optional extra [status counters](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#private-node-observation)
+require a signed keeper request and contain aggregate counts.
+
+[Public mode](https://github.com/forgesworn/spry-turn/blob/main/docs/public-mode.md) requires explicit operator configuration.
+The standard node publishes discovery adverts only to destinations chosen
+by that operator. This release adds no default operator, directory or
+credential service. The [loopback evidence](https://github.com/forgesworn/spry-turn/blob/main/docs/portable-performance.md)
+does not assess a live deployment or change the legal analysis below.
 
 ## Position today and intended operation
 

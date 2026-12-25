@@ -4,7 +4,7 @@ use crate::{
     signalling::{ControlHandler, RelayControl, RelayOptions, SignallingRuntime},
 };
 use serde_json::{Value, json};
-use spry_access::{Authority, MAX_BODY, Refused, Result, hash};
+use spry_access::{Authority, MAX_BODY, Refusal, Refused, Result, hash};
 use spry_link::{
     control::{AcceptedRequest, ControlEndpoint, RelayPolicy},
     identity::{Event, Identity},
@@ -35,18 +35,40 @@ impl ServiceState {
         }
     }
     pub(crate) fn node(authority: Authority, pairing: String) -> Self {
-        Self::with_live_access(authority, Some(pairing))
+        Self::live(
+            authority,
+            Arc::new(crate::node_profile::Policy::new(Some(pairing))),
+        )
     }
-    pub(crate) fn with_live_access(authority: Authority, desk: Option<String>) -> Self {
+    pub(crate) fn supervised(
+        authority: Authority,
+        policy: Arc<crate::node_profile::Policy>,
+    ) -> Self {
+        Self::live(authority, policy)
+    }
+    /// A standalone relay whose owner and paired apps end access at once.
+    pub(crate) fn standalone(authority: Authority) -> Self {
+        Self::live(
+            authority,
+            Arc::new(crate::node_profile::Policy::for_standalone()),
+        )
+    }
+    fn live(authority: Authority, policy: Arc<crate::node_profile::Policy>) -> Self {
         Self {
-            node_policy: Some(Arc::new(crate::node_profile::Policy::new(desk))),
+            node_policy: Some(policy),
             ..Self::new(authority)
         }
     }
-    pub(crate) fn desk_controlled(&self) -> bool {
+    pub(crate) fn keeper(&self) -> bool {
         self.node_policy
             .as_ref()
-            .is_some_and(|policy| policy.is_desk())
+            .is_some_and(|policy| policy.keeper())
+    }
+    /// Whether the owner of this standalone relay can end issued logins.
+    pub(crate) fn live_revocation(&self) -> bool {
+        self.node_policy
+            .as_ref()
+            .is_some_and(|policy| policy.standalone())
     }
     /// Serve behind the given proxies instead of the loopback default.
     pub(crate) fn behind(mut self, proxies: crate::proxy::ProxyPolicy) -> Self {
@@ -63,20 +85,27 @@ impl ServiceState {
             .map_err(|_| Refused(503, "Spry is temporarily unavailable."))?
             .clone())
     }
+    /// Only a standalone standard relay, with or without live revocation.
     pub(crate) fn supports_owner_check(&self, auth: &Authority) -> Result<bool> {
-        Ok(!self.desk_controlled()
+        Ok((self.node_policy.is_none() || self.live_revocation())
             && auth.config.ready
             && auth.config.audience.is_none()
             && auth.config.transport_endpoint.is_none()
             && self.private()?.is_none())
     }
-    pub(crate) fn api(&self, key: &str, path: &str, body: &Value, now: u64) -> Result<Value> {
+    pub(crate) fn api(
+        &self,
+        key: &str,
+        path: &str,
+        body: &Value,
+        now: u64,
+    ) -> std::result::Result<Value, Refusal> {
         if serde_json::to_vec(body)
             .map_err(|_| Refused(400, "Invalid request."))?
             .len()
             > MAX_BODY
         {
-            return Err(Refused(413, "Request too large."));
+            return Err(Refused(413, "Request too large.").into());
         }
         let mut authority = self
             .lock()
@@ -90,20 +119,13 @@ impl ServiceState {
         let private = self.private()?;
         if matches!(path, "/v1/pairings/check-owner" | "/v1/owner/confirm") {
             if !self.supports_owner_check(&authority)? {
-                return Err(Refused(404, "Not found."));
+                return Err(Refused(404, "Not found.").into());
             }
             let answer = self
                 .checks
                 .lock()
                 .map_err(|_| Refused(503, "Owner check unavailable."))?
-                .handle(
-                    &mut authority,
-                    key,
-                    path,
-                    body,
-                    now,
-                    self.node_policy.is_some(),
-                )?;
+                .handle(&mut authority, key, path, body, now, self.live_revocation())?;
             // Publish removals to the packet loop before returning success.
             if let Some(policy) = &self.node_policy {
                 policy.synchronise(&authority, key, path, body, &answer, now)?;
@@ -112,7 +134,7 @@ impl ServiceState {
         }
         if path == "/v1/owner/stats" {
             if !authority.config.owners.contains(key) {
-                return Err(Refused(403, "Node approval required."));
+                return Err(Refused(403, "Node approval required.").into());
             }
             let Some(private) = private else {
                 return Ok(json!({"available":false}));
@@ -139,7 +161,7 @@ impl ServiceState {
                 .as_str()
                 .ok_or(Refused(400, "Invalid request."))?;
             if !authority.pairing_authorises(pair, key) {
-                return Err(Refused(403, "Spry is no longer paired. Pair it again."));
+                return Err(Refused(403, "Spry is no longer paired. Pair it again.").into());
             }
             let scope = body["scope"]
                 .as_str()
@@ -148,7 +170,7 @@ impl ServiceState {
                 .as_str()
                 .ok_or(Refused(400, "Invalid request."))?;
             if !opaque(scope) || !opaque(device) {
-                return Err(Refused(400, "Invalid request."));
+                return Err(Refused(400, "Invalid request.").into());
             }
             let events: Vec<Event> = serde_json::from_value(body["peers"].clone())
                 .map_err(|_| Refused(400, "Invalid peer routes."))?;
@@ -183,7 +205,7 @@ impl ServiceState {
             None
         };
         let mut request_body = body.clone();
-        if self.desk_controlled() && path == "/v1/grants/devices" {
+        if self.keeper() && path == "/v1/grants/devices" {
             if let Some(body) = request_body.as_object_mut() {
                 body.remove("expiration");
             }
@@ -231,9 +253,18 @@ impl ControlHandler for ServiceState {
     fn handle(&self, request: &AcceptedRequest, now: u64) -> (u16, Value) {
         match self.api(&request.key, &request.path, &request.body, now) {
             Ok(body) => (200, body),
-            Err(Refused(status, message)) => (status, json!({"error":message})),
+            Err(refusal) => refusal_body(refusal),
         }
     }
+}
+/// A refusal as a control reply: the unchanged `error` text, and `code` when
+/// the refusal has one.
+pub(crate) fn refusal_body(Refusal(status, message, code): Refusal) -> (u16, Value) {
+    let mut body = json!({"error":message});
+    if let Some(code) = code {
+        body["code"] = json!(code);
+    }
+    (status, body)
 }
 fn opaque(value: &str) -> bool {
     value.len() == 64
@@ -582,12 +613,11 @@ pub(crate) fn relay_options(
                 if count == 0 {
                     return Err("No control CA certificate".into());
                 }
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+                let config =
+                    rustls::ClientConfig::builder_with_provider(spry_turn::tls::provider())
+                        .with_safe_default_protocol_versions()?
+                        .with_root_certificates(roots)
+                        .with_no_client_auth();
                 Ok(Arc::new(config))
             },
         )

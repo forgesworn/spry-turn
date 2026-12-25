@@ -94,8 +94,16 @@ async fn fixture_relay() -> String {
 }
 
 /// Held from reserving ports until the node has bound them or exited, so
-/// parallel tests never pick the same free ports.
+/// parallel tests never pick the same free ports. Every other test that starts
+/// a process holds it while it does: until the new process has loaded, it has
+/// a copy of each open socket, and a port released meanwhile is still in use.
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn starting() -> std::sync::MutexGuard<'static, ()> {
+    STARTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Loopback ports for the listener and two allocation ports, reserved
 /// together and released just before the node binds them.
@@ -488,7 +496,8 @@ async fn a_supervised_node_answers_room_grants_over_control_and_dies_with_its_su
 
     // The embedded relay accepts those credentials and advertises the
     // supervisor's public address and mapped port, not the local bind.
-    let relayed = allocate(listen, &issued).unwrap();
+    let active = open_allocation(listen, &issued).unwrap();
+    let relayed = active.relayed;
     assert_eq!(relayed.ip().to_string(), PUBLIC_IP);
     assert!([51002, 51003].contains(&relayed.port()), "{relayed}");
     // A wrong password is refused by the same relay.
@@ -498,6 +507,71 @@ async fn a_supervised_node_answers_room_grants_over_control_and_dies_with_its_su
         forged["username"].as_str().unwrap()
     ));
     assert_eq!(allocate(listen, &forged), Err(401));
+
+    // The same device also has a live allocation in an unrelated room.
+    let (status, other) = ask(
+        &mut socket,
+        &host,
+        &target,
+        "/v1/grants",
+        json!({"pairing":pairing,"scope":spry_access::hash("second-room")}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let other = &other["token"];
+    let (status, _) = ask(
+        &mut socket,
+        &host,
+        &target,
+        "/v1/grants/devices",
+        json!({"v":1,"pairing":pairing,"grant":other,"add":[guest.public_key()],"revision":1}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, second_login) = ask(
+        &mut socket,
+        &guest,
+        &target,
+        "/v1/credentials",
+        json!({"grant":other}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let survivor = open_allocation(listen, &second_login).unwrap();
+    let local = |allocation: &Open| {
+        std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            if allocation.relayed.port() == 51002 {
+                first
+            } else {
+                second
+            },
+        ))
+    };
+    active.permit(local(&survivor));
+    survivor.permit(local(&active));
+    active.send(local(&survivor), b"before");
+    assert_eq!(data_indications(&survivor.socket), 1);
+
+    let (status, _) = ask(
+        &mut socket,
+        &host,
+        &target,
+        "/v1/grants/remove",
+        json!({"pairing":pairing,"grant":token}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    active.send(local(&survivor), b"after");
+    assert_eq!(data_indications(&survivor.socket), 0);
+    assert_eq!(allocate(listen, &issued), Err(401));
+    // Both ports were busy. The revoked port is available and the surviving
+    // allocation can still forward over its original socket and permission.
+    let replacement = open_allocation(listen, &second_login).unwrap();
+    assert_eq!(replacement.relayed, active.relayed);
+    replacement.permit(local(&survivor));
+    survivor.send(local(&replacement), b"still live");
+    assert_eq!(data_indications(&replacement.socket), 1);
 
     // The TCP port is the TURN listener, not an HTTP service.
     let mut probe = TcpStream::connect(("127.0.0.1", listen)).unwrap();
@@ -538,8 +612,14 @@ async fn a_port_in_use_stops_the_node_before_it_writes_state_or_reports_ready() 
     let _starting = STARTING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (listen, first, second) = ports();
-    let occupied = UdpSocket::bind(("127.0.0.1", listen)).unwrap();
+    // Another process can take the port once `ports` releases it: try again.
+    let (listen, first, second, occupied) = (0..8)
+        .find_map(|_| {
+            let (listen, first, second) = ports();
+            let occupied = UdpSocket::bind(("127.0.0.1", listen)).ok()?;
+            Some((listen, first, second, occupied))
+        })
+        .expect("a port to occupy");
     let mut node = spawn(&relay, listen, first, second, &host.public_key());
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -746,7 +826,9 @@ fn refused(arguments: &[&str], environment: &[(&str, &str)]) -> String {
     if !arguments.contains(&"--state-file") {
         command.arg("--state-file").arg(&state);
     }
+    let starting = starting();
     let mut child = command.spawn().unwrap();
+    drop(starting);
     let deadline = Instant::now() + Duration::from_secs(5);
     let result = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -834,6 +916,7 @@ fn other_profiles_settings_and_open_modes_refuse_to_start() {
     private_bind[8] = "203.0.113.7";
     assert!(refused(&private_bind, &[]).contains("--public-ip"));
     let refusal = {
+        let _starting = starting();
         let mut command = Command::new(env!("CARGO_BIN_EXE_spry-node"));
         let output = command
             .env_clear()
@@ -1403,6 +1486,7 @@ async fn a_router_that_goes_quiet_for_good_ends_the_node_with_the_cannot_host_co
 
 #[test]
 fn map_ports_refuses_explicit_public_values_and_names_the_setting() {
+    let _starting = starting();
     let output = Command::new(env!("CARGO_BIN_EXE_spry-node"))
         .env_clear()
         .envs(crate::platform_environment())

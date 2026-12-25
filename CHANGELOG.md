@@ -1,5 +1,228 @@
 # Changelog
 
+## Unreleased
+
+- Add `SPRY_LIVE_REVOCATION=true` for a standalone standard relay. Removing a
+  grant or a pairing then ends its issued logins and active allocations at once
+  instead of within five minutes. It is off by default and refused with public
+  mode, `SPRY_PAIRING_KEY` and the private mesh. See
+  [standalone](docs/standalone.md#stop-forwarding-when-access-is-removed).
+- Let a paired app ask the relay owner to confirm access with a short-lived
+  eight-digit code, through `/v1/pairings/check-owner` and `/v1/owner/confirm`.
+  The public status gains `ownerCheck` and `liveRevocation`.
+- Stop the relay test suite failing on busy hosts. A test that started a child
+  process briefly shared its open sockets with it, so a port another test had
+  just closed was still in use. Such tests no longer overlap, there or in the
+  service suites, and the connection table tests open fewer sockets. The change
+  of test ports in 0.5.8 did not cure this.
+
+## 0.5.8 (25 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+Before upgrading: a client can no longer reach a UDP service on one of the
+relay host's own public addresses through the relay, and building from source
+needs Rust 1.87.
+
+- Refuse a peer on one of the relay host's own public addresses. A host with
+  several public addresses has some that are neither its relay address nor in
+  a refused range, and a permission for one let a client with valid
+  credentials reach the host's own UDP services. CreatePermission and
+  ChannelBind now answer 403 for any public address the host would deliver to
+  itself, found by one routing lookup that sends nothing. A lookup that
+  cannot be made, for instance with no descriptor left, refuses the address.
+  This is on by default with no option. The relay and advertised addresses
+  keep their existing rule: live allocations' ports only.
+- Serve a renewed TLS certificate without a restart. `spry-turn serve` reads
+  `--tls-cert` and `--tls-key` again within five seconds of a change, and the
+  embedded relay of `spry-node` when a connection arrives. New connections get
+  the new certificate and open ones are untouched. Files that do not load or
+  match are refused and the previous certificate stays in use. Library hosts
+  get the same from `tls::CertificateFiles`.
+- Add `spry-turn serve --stats-interval SECONDS`, off by default: one stderr
+  line of the aggregate `relay_metrics()` counters at that interval, with no
+  address, username or peer.
+- Count allocations for each credential as they are made and removed. An
+  Allocate no longer scans every allocation for expired leases and the
+  caller's total; expired leases are still dropped before a quota or a relay
+  port is refused.
+- `allowed_external_ip` now refuses IPv4 loopback itself. Peer decisions do
+  not change: loopback was already settled before that rule is reached.
+- Move the peer address policy into `turn::policy` as functions of the
+  configuration and live relay ports, with one path for permissions and peers,
+  and the slot tables and allocation store into their own module.
+- Pin the compiler in `rust-toolchain.toml` (now 1.101.0), so local builds, CI
+  and released executables use one version, and let Dependabot propose its
+  updates.
+- Raise the minimum Rust version from 1.85 to 1.87. The RustCrypto update below
+  brings in `ctutils`, and every release of it with the fix for
+  RUSTSEC-2026-0385 needs 1.87.
+- Add four fuzz targets: the peer policy against a separate address table,
+  authenticated requests with relaying and lease expiry through the relay's
+  own handler, TCP stream framing against a reference reading, and the pairing
+  and access authority. CI runs all seven targets in one job, and a weekly
+  workflow runs each for ten minutes with a seed that changes every run.
+- TLS configurations name their crypto provider, in `tls::provider()`, instead
+  of using the builder that rustls 0.23.49 deprecates. The provider is still
+  *ring*, which rustls now marks deprecated for having no post-quantum key
+  exchange.
+- Move to the RustCrypto 0.11 generation: `hmac` 0.13.0, `hkdf` 0.13.0, and
+  `sha1`, `sha2` and `md-5` 0.11.0. HMAC keys are set through `KeyInit`.
+- Group major cargo updates by dependency across the root and fuzz lockfiles.
+  Ungrouped, each updated one directory and left `fuzz/Cargo.lock` behind,
+  which failed every fuzz job.
+- Name the RustCrypto and serde crates in full in the Dependabot groups. The
+  `chacha20*` wildcard ranked below the group for minor updates, so `chacha20`
+  was proposed apart from the crates it moves with.
+- Dependencies: `base64` 0.23.1, `getrandom` 0.4.4 and `chacha20` 0.10.2, in
+  the workspace and fuzz lockfiles together, and the minor updates in #114,
+  among them `rustls` 0.23.49 and `tokio` 1.55.0. `THIRD_PARTY_LICENSES.txt` is
+  regenerated for all of them.
+- Tests that reserve a port for a relay or service to bind keep it outside the
+  ephemeral range, where a parallel test could take it first.
+
+## 0.5.7 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+- Add an opt-in loopback client listener (`Config.local_listen`, `--local-listen`
+  on `spry-turn serve`, and `--local-listen-port` / `ready.localUrls` on
+  `spry-node supervised`) for same-host clients when `--bind` routes through a
+  VPN tunnel such as macOS `utun`. Guest `/v1/credentials` answers stay
+  strictly public, `allow_loopback_peers` stays disabled, and same-host clients
+  bridge to remote peers via in-process own-allocation hairpinning.
+- Qualify `spry-node supervised --map-ports --gateway 10.2.0.1` over live
+  Proton VPN `utun6` (4 allocation plus 2 listener NAT-PMP ports, encrypted
+  `spry:` control over TLS and SOCKS5, and 76 s lease renewal soak) and
+  cross-network KithMoot WebRTC calls (`m4` outside Proton <-> `m4` and `m4`
+  outside Proton <-> same-host `M1` via `ready.localUrls`, over UDP and TCP
+  plus 70 s sustained renewal survival).
+
+## 0.5.6 (24 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`) and
+sustained WAN reconnect, TLS-over-tunnel, sleep/wake and home-router checks
+remain open.
+
+- Deliver own-allocation relay-to-relay traffic directly inside `Server` instead
+  of calling UDP `send_to` on `config.relay_ip`. Point-to-point macOS `utun` VPN
+  interfaces route local-IP packets back down the tunnel rather than loopback;
+  in-process delivery still enforces permissions, dynamic peer policy and both
+  per-allocation and aggregate bandwidth caps.
+- Record bounded Proton VPN NAT-PMP and WAN relay-to-relay verification
+  findings in [Explicit allocation port mappings](docs/mapped-ports.md), and
+  confirm quiet-host Apple M4 Max UDP parity against `0.5.4`.
+
+## 0.5.5 (23 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; performance figures
+come from local loopback measurements rather than WAN or real-device calls.
+
+- Decline standalone unauthenticated STUN Binding lookups with 403 on the
+  paired TURN profile (`Server::disable_standalone_binding`) while keeping
+  authenticated allocations and ICE checks working.
+- Guard empty writes against null copies in `spry_relay_next_line` and clear
+  pending JVM exceptions and oversized UTF strings at every JNI entry point.
+- Ignore port zero in `CreatePermission` per RFC 5766 / RFC 8656 while still
+  enforcing own-IP and bridge isolation.
+- Harden `spry-portmap` mapping ledgers with single-write atomic `upsert`,
+  `0o600` private regular-file checks, directory syncing and unique temp files.
+- Add `Server::waker` (`WakeHandle`) so idle relays, mesh forwarders and port
+  mappers block until woken instead of spinning on 20 ms to 500 ms timers.
+- Speed up the safe-Rust packet forwarding paths: 64-bit sub-second token
+  refills, generation-tagged connection slots, slot-indexed allocation lookups,
+  SplitMix64 Data-indication transaction IDs, cached static channel policies,
+  single per-poll clock capture, direct immediate plain-TCP socket writes and
+  zero-copy aligned stream reads.
+
+## 0.5.4 (20 December 2026)
+
+This MIT prerelease improves forwarding with live access checks and ends
+supervised access when a host removes a device or room grant. See the
+[portable relay comparison](docs/portable-performance.md) for the measured
+loopback gains, memory costs and unresolved variation in paced TLS traffic.
+The release uses the existing native, Android and standalone image channels.
+
+- Supervised relays withdraw live room and device logins on removal.
+  A full restart requires new credentials. Existing grants survive.
+- Keeper and supervised hosts share one bounded login table and signal
+  changes to the relay. The relay still checks live access on every payload.
+- Allocate stream buffers on demand, read allocation counts in constant
+  time and limit work per busy socket so other clients and timers progress.
+- Keep TLS state out of plain TCP entries. Send replies straight to rustls
+  when possible and queue any remaining plaintext in order.
+- Allow a signed keeper status request to opt into version 2 metrics for
+  verified and unverified request refusals. Public status is unchanged.
+
+## 0.5.3 (19 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. A host paired over `spry:` can now
+end a room grant through the control channel, which the supervised relay
+answered 404 before, and three refusals carry a stable `code` beside their
+unchanged text. KithMoot needs the first so that stopping sharing a
+built-in call relay in a room takes effect. No qualification was run for
+this release, and it does not deploy a hosted relay.
+
+- Make `/v1/grants/remove` a `spry:` control path, in the standalone node
+  and in supervised mode, so a host can end a room grant it holds over the
+  control channel. Supervised mode answered it 404 before.
+- Add a stable `code` to three node refusals, beside the unchanged `error`
+  text: `pairing-unknown`, `grant-other-pairing` and `grants-full`, over
+  HTTP and over `spry:`. Other refusals carry none.
+- Public API change in `spry-access`: `Authority::handle` and
+  `Authority::handle_limited` now return `Result<Value, Refusal>`.
+  `Refusal(status, message, code)` is new, and `From<Refused>` converts a
+  plain refusal, so `?` still works on `Refused` results. An embedder that
+  matched `Refused(status, message)` on the answer matches
+  `Refusal(status, message, code)`; the `spry-ffi` crate is unaffected.
+- Regenerate `THIRD_PARTY_LICENSES.txt` for the locked dependency versions
+  (`serde` 1.0.230, `serde_json` 1.0.157, `pin-project-lite` 0.2.19). The
+  0.5.2 archives listed the versions before their updates; the licences are
+  the same.
+
+## 0.5.2 (18 December 2026)
+
+Public MIT prerelease through the existing native executable, Android
+library and container image channels. It raises the per-address allowance
+for UDP requests without a nonce, so that devices behind one address keep
+their calls when their TURN logins renew together. In a seven-device test
+behind one address, 245 of 252 renewals kept their connection, against 196
+of 241 at the old allowance. It also moves `serde` off the yanked 1.0.229
+and `pin-project-lite` off the yanked 0.2.17. No qualification was run for
+this release, and it does not deploy a hosted relay.
+
+- Raise the per-address allowance for UDP requests that carry no nonce from
+  5 a second (burst 20) to 20 a second (burst 100), the verified per-address
+  rate. A browser sends such requests for every new TURN port it opens (one
+  per peer connection, per network and per ICE restart): its first Allocate,
+  retransmits, and STUN Binding requests from the same port, about three of
+  each per port in a KithMoot test. Renewals therefore arrive in bursts from
+  one address, and devices behind one address share the allowance, so the
+  excess was dropped silently and waited for the client's retransmits.
+  Behind a shared address, four times more first requests are now admitted
+  each second.
+- The most one address (IPv6: one /64) can have reflected at a spoofed victim
+  is now 20 challenges a second, burst 100, each 88 bytes plus the realm
+  (100 with the default realm). The challenge size is unchanged. The shared
+  budget for such requests, 2,000 a second (burst 2,000), is unchanged, so
+  the relay's total is unchanged. Nonce binding, authentication, the verified
+  budget and the per-allocation budgets are unchanged.
+- Only the two constants changed; the receive path is the same.
+- Dependencies: `serde` 1.0.230 and `serde_json` 1.0.157 (#95), and
+  `pin-project-lite` off the yanked 0.2.17 (#90).
+
 ## 0.5.1 (2 December 2026)
 
 Public MIT prerelease through the existing native executable, Android

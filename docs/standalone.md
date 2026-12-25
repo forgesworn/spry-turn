@@ -37,6 +37,13 @@ deterministic pre-trusted pairing; owner claim codes, extra pairings and
 member vouching are refused. The normal standalone, private and supervised
 profiles retain their existing behaviour when the setting is absent.
 
+On this profile the client listeners decline standalone STUN Binding
+requests with a 403 error and no mapped address. A health check can verify
+that refusal. The node remains reachable for the TURN login exchange.
+Authorised clients obtain their mapped address during allocation and
+exchange ICE checks through the relay. Do not configure this listener
+as a separate STUN service.
+
 The desk uses the existing signed grant creation, device registration and
 grant removal paths. In this profile a device registration that adds keys
 also supplies `expiration`, taken from their keeper-signed grant. Batch
@@ -59,10 +66,12 @@ relay polls it at most 50 ms apart to free idle revoked allocations. Revoking
 one room does not rotate the common secret or end another room's calls.
 Restarting the service starts with no issued usernames or desk lease.
 
-Signed `POST /v1/node/status`, with the same body as the lease request,
-returns only readiness, lease state, allocation count and forwarded byte
-count. The profile's unauthenticated `GET /v1/status` has the same bounded
-shape, with no address, room id, key or login. Issued username state has a
+The profile's unauthenticated `GET /v1/status` returns readiness, lease
+state, allocation count and forwarded byte count, with no address, room id,
+key or login. Signed `POST /v1/node/status`, with the same body as the lease
+request, adds [aggregate metrics](api.md#private-node-observation).
+Include `"metricsVersion":2` for request refusals split by address
+verification. Issued username state has a
 16,384-entry cap; reaching it refuses further issuance rather than evicting
 live logins.
 

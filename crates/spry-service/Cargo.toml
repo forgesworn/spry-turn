@@ -2,7 +2,7 @@
 name = "spry-service"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 publish = false
 license = "MIT"
 authors = ["TheCryptoDonkey"]
@@ -20,24 +20,24 @@ fixture-counts = ["spry-turn/fixture-counts"]
 spry-access = { path = "../spry-access", version = "=0.1.0" }
 spry-link = { path = "../spry-link", version = "=0.1.0" }
 spry-portmap = { path = "../spry-portmap", version = "=0.1.0" }
-spry-turn = { path = "../..", version = "=0.5.1", default-features = false, features = ["runtime", "turn", "connected-udp", "tls"] }
-socket2 = { version = "=0.6.5", features = ["all"] }
+spry-turn = { path = "../..", version = "=0.5.8", default-features = false, features = ["runtime", "turn", "connected-udp", "tls"] }
+socket2 = { version = "=0.6.7", features = ["all"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
-webpki-roots = "=1.0.11"
-bytes = "=1.12.1"
-getrandom = "=0.3.4"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+webpki-roots = "=1.0.12"
+bytes = "=1.12.2"
+getrandom = "=0.4.4"
 http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
-serde_json = "=1.0.154"
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "process", "io-util", "macros"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+serde_json = "=1.0.157"
+tokio = { version = "=1.55.0", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal", "process", "io-util", "macros"] }
 url = "=2.5.9"
 
 [dev-dependencies]
 spry-portmap = { path = "../spry-portmap", version = "=0.1.0", features = ["testing"] }
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 secp256k1 = { version = "=0.33.1", default-features = false, features = ["std"] }
 
 [lints.rust]
