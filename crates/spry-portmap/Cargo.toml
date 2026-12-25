@@ -16,7 +16,7 @@ readme = "README.md"
 testing = []
 
 [dependencies]
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 socket2 = "=0.6.5"
 
 [dev-dependencies]
