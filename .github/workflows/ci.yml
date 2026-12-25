@@ -82,7 +82,7 @@ jobs:
             .local/linux-artifact/*.sha256
           if-no-files-found: error
           retention-days: 3
-  # Cargo.toml and the README state Rust 1.85 as the minimum; keep it true.
+  # Cargo.toml and the README state Rust 1.87 as the minimum; keep it true.
   msrv:
     runs-on: ubuntu-24.04
     env:
@@ -91,9 +91,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 15 November 2026
         with:
-          toolchain: "1.85"
+          toolchain: "1.87"
       # Named explicitly: rust-toolchain.toml would otherwise select its own.
-      - run: cargo +1.85 check --locked --workspace --all-features
+      - run: cargo +1.87 check --locked --workspace --all-features
   # The release workflow ships x86_64-pc-windows-msvc executables. The
   # socket, browser and stress fixtures above are POSIX harnesses; this job
   # runs the Rust suite against the Windows release build.

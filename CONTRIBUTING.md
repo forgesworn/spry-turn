@@ -50,7 +50,7 @@ shipping server, library and socket load generator are Rust.
 
 `rust-toolchain.toml` pins the compiler that CI and the released executables
 use; rustup installs it on first use. Dependabot proposes its updates. The
-minimum supported version stays 1.85 and has its own CI job. The container
+minimum supported version is 1.87 and has its own CI job. The container
 image is built with the compiler image named in `Dockerfile`, pinned there by
 digest.
 
@@ -77,7 +77,7 @@ the [operator acceptance runner](docs/kithmoot-acceptance.md).
 For WASM build and actual execution, use [the API commands](docs/api.md#wasm-build).
 Run an appropriate credential/source scan before pushing; never suppress a
 finding without inspecting and resolving its cause. Current CI runs native
-checks and interop on Linux/macOS, the Rust suite on Windows, a Rust 1.85
+checks and interop on Linux/macOS, the Rust suite on Windows, a Rust 1.87
 build and the WASM codec build on Linux.
 
 Dependencies are pinned exactly, so the `audit` workflow checks all three

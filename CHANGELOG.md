@@ -29,30 +29,33 @@
 - Move the peer address policy into `turn::policy` as functions of the
   configuration and live relay ports, with one path for permissions and peers,
   and the slot tables and allocation store into their own module.
-- Pin the compiler in `rust-toolchain.toml` (1.100.1), so local builds, CI
+- Pin the compiler in `rust-toolchain.toml` (now 1.101.0), so local builds, CI
   and released executables use one version, and let Dependabot propose its
-  updates. The 1.85 minimum is unchanged and still checked.
+  updates.
+- Raise the minimum Rust version from 1.85 to 1.87. The RustCrypto update below
+  brings in `ctutils`, and every release of it with the fix for
+  RUSTSEC-2026-0385 needs 1.87.
 - Add four fuzz targets: the peer policy against a separate address table,
   authenticated requests with relaying and lease expiry through the relay's
   own handler, TCP stream framing against a reference reading, and the pairing
   and access authority. CI runs all seven targets in one job, and a weekly
   workflow runs each for ten minutes with a seed that changes every run.
-- Build with rustls 0.23.49 as well as 0.23.46: TLS configurations name their
-  crypto provider, in `tls::provider()`, instead of using the builder that
-  release deprecates. The provider is still *ring*, which rustls now marks
-  deprecated for having no post-quantum key exchange.
-- Build with the RustCrypto 0.11 generation (`hmac` 0.13, `sha1` and `sha2`
-  0.11, `hkdf` 0.13, `chacha20` 0.10) as well as the pinned one: HMAC keys are
-  set through `KeyInit`, which both provide. The digest crates keep their pins.
+- TLS configurations name their crypto provider, in `tls::provider()`, instead
+  of using the builder that rustls 0.23.49 deprecates. The provider is still
+  *ring*, which rustls now marks deprecated for having no post-quantum key
+  exchange.
+- Move to the RustCrypto 0.11 generation: `hmac` 0.13.0, `hkdf` 0.13.0, and
+  `sha1`, `sha2` and `md-5` 0.11.0. HMAC keys are set through `KeyInit`.
 - Group major cargo updates by dependency across the root and fuzz lockfiles.
   Ungrouped, each updated one directory and left `fuzz/Cargo.lock` behind,
   which failed every fuzz job.
 - Name the RustCrypto and serde crates in full in the Dependabot groups. The
   `chacha20*` wildcard ranked below the group for minor updates, so `chacha20`
   was proposed apart from the crates it moves with.
-- Dependencies: `base64` 0.23.1, `getrandom` 0.4.3 and `chacha20` 0.10.2, in
-  the workspace and fuzz lockfiles together, with `THIRD_PARTY_LICENSES.txt`
-  regenerated for them. No source change was needed.
+- Dependencies: `base64` 0.23.1, `getrandom` 0.4.4 and `chacha20` 0.10.2, in
+  the workspace and fuzz lockfiles together, and the minor updates in #114,
+  among them `rustls` 0.23.49 and `tokio` 1.55.0. `THIRD_PARTY_LICENSES.txt` is
+  regenerated for all of them.
 
 ## 0.5.7 (24 December 2026)
 

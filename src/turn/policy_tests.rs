@@ -3746,7 +3746,7 @@ fn many_ports_from_one_address_share_one_allowance() {
 /// sources at full rate is admitted only as far as the budget refills.
 #[test]
 fn many_sources_cannot_take_more_than_the_shared_budget_refills() {
-    const _: () = assert!(UNVERIFIED_REQUEST_BURST % UNVERIFIED_SOURCE_BURST == 0);
+    const _: () = assert!(UNVERIFIED_REQUEST_BURST.is_multiple_of(UNVERIFIED_SOURCE_BURST));
     let mut server = budget_server();
     let (t0, unix) = (Instant::now(), unix_time());
     let plain = request(1, None);
@@ -3789,7 +3789,7 @@ fn a_nonce_holder_is_admitted_when_the_unconfirmed_budget_is_spent() {
     // budget must divide exactly by one source's burst, or the last source
     // would be refused part-way and the loop below would fail for a reason
     // that has nothing to do with nonce holders.
-    const _: () = assert!(UNVERIFIED_REQUEST_BURST % UNVERIFIED_SOURCE_BURST == 0);
+    const _: () = assert!(UNVERIFIED_REQUEST_BURST.is_multiple_of(UNVERIFIED_SOURCE_BURST));
     let plain = request(1, None);
     let sources = UNVERIFIED_REQUEST_BURST / UNVERIFIED_SOURCE_BURST;
     for _ in 0..sources {
