@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `SPRY_LIVE_REVOCATION=true` for a standalone standard relay. Removing a
+  grant or a pairing then ends its issued logins and active allocations at once
+  instead of within five minutes. It is off by default and refused with public
+  mode, `SPRY_PAIRING_KEY` and the private mesh. The public status gains
+  `liveRevocation`. See
+  [standalone](docs/standalone.md#stop-forwarding-when-access-is-removed).
 - Stop the relay test suite failing on busy hosts. A test that started a child
   process briefly shared its open sockets with it, so a port another test had
   just closed was still in use. Such tests no longer overlap, there or in the

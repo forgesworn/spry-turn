@@ -1,4 +1,4 @@
-//! Live access for keeper-controlled and supervised nodes. Only the issued
+//! Live access for keeper-controlled, supervised and standalone nodes. Only the issued
 //! username crosses into the packet relay. Room and device state stays here.
 use crate::node::ServiceState;
 use serde_json::{Value, json};
@@ -35,9 +35,20 @@ struct MetricsSnapshot {
     value: spry_turn::turn::RelayMetrics,
 }
 
+/// Who decides that an issued login has ended.
+enum Mode {
+    /// An external grant desk, named by its pairing. Only this profile needs a
+    /// signed lease and deadlines.
+    Keeper(String),
+    /// The supervising process, through sealed grants and their removal lists.
+    Supervised,
+    /// The owner and paired apps of a standalone relay. The authority's current
+    /// grants decide, so any change to them can end a login.
+    Standalone,
+}
+
 pub(crate) struct Policy {
-    // Only the keeper profile requires a signed desk lease and deadlines.
-    pairing: Option<String>,
+    mode: Mode,
     view: Arc<RwLock<View>>,
     changed: Arc<AtomicBool>,
     waker: Mutex<Option<WakeHandle>>,
@@ -48,11 +59,20 @@ pub(crate) struct Policy {
 
 impl Policy {
     pub fn keeper(&self) -> bool {
-        self.pairing.is_some()
+        matches!(self.mode, Mode::Keeper(_))
+    }
+    pub fn standalone(&self) -> bool {
+        matches!(self.mode, Mode::Standalone)
     }
 
-    pub fn deadline(&self, key: &str, body: &Value, now: u64) -> Result<u64> {
-        if !self.keeper() {
+    pub fn deadline(
+        &self,
+        authority: &Authority,
+        key: &str,
+        body: &Value,
+        now: u64,
+    ) -> Result<u64> {
+        if matches!(self.mode, Mode::Supervised) {
             // No extra desk deadline. Live issuance still uses a fresh login
             // so re-registering a device cannot revive its previous logins.
             return Ok(u64::MAX);
@@ -60,6 +80,12 @@ impl Policy {
         let token = body["grant"]
             .as_str()
             .ok_or(Refused(403, "Call access has expired."))?;
+        if self.standalone() {
+            // A limited mint gives every login a fresh random username.
+            return authority
+                .credential_deadline(token, key, now)
+                .ok_or(Refused(403, "Call access has expired."));
+        }
         self.view
             .read()
             .map_err(|_| Refused(503, "Unavailable."))?
@@ -69,9 +95,16 @@ impl Policy {
             .filter(|end| *end > now)
             .ok_or(Refused(403, "Call access has expired."))
     }
+    /// The keeper profile when given its pairing, otherwise the supervised one.
     pub fn new(pairing: Option<String>) -> Self {
+        Self::with_mode(pairing.map_or(Mode::Supervised, Mode::Keeper))
+    }
+    pub fn for_standalone() -> Self {
+        Self::with_mode(Mode::Standalone)
+    }
+    fn with_mode(mode: Mode) -> Self {
         Self {
-            pairing,
+            mode,
             view: Arc::new(RwLock::new(View::default())),
             changed: Arc::new(AtomicBool::new(false)),
             waker: Mutex::new(None),
@@ -160,8 +193,10 @@ impl Policy {
         body: &Value,
         now: u64,
     ) -> Result<Option<Value>> {
-        let Some(pairing) = &self.pairing else {
-            // The supervised handler has its own sealed-grant allowlist.
+        let Mode::Keeper(pairing) = &self.mode else {
+            // The supervised handler has its own sealed-grant allowlist. On a
+            // standalone relay the ordinary signed owner and pairing API still
+            // authorises each operation, with no desk, lease or metrics.
             return Ok(None);
         };
         match path {
@@ -222,6 +257,31 @@ impl Policy {
             _ => Err(Refused(403, "This node is controlled by its keeper.")),
         }
     }
+    /// End every standalone login whose grant no longer admits its device. A
+    /// login was capped at its membership deadline at issue and is never
+    /// extended here.
+    fn recheck(&self, authority: &Authority, path: &str, now: u64) -> Result<()> {
+        if !matches!(
+            path,
+            "/v1/grants/devices"
+                | "/v1/grants/remove"
+                | "/v1/owner/grants/remove"
+                | "/v1/pairings/remove"
+                | "/v1/pairings/remove-self"
+        ) {
+            return Ok(());
+        }
+        self.view
+            .write()
+            .map_err(|_| Refused(503, "Unavailable."))?
+            .users
+            .retain(|_, entry| {
+                entry.expires > now
+                    && authority.credential_access(&entry.scope.0, &entry.scope.1, now)
+            });
+        self.notify_change();
+        Ok(())
+    }
     pub fn synchronise(
         &self,
         authority: &Authority,
@@ -231,6 +291,10 @@ impl Policy {
         answer: &Value,
         now: u64,
     ) -> Result<()> {
+        // Owner and pairing changes name no grant, so settle these first.
+        if self.standalone() && path != "/v1/credentials" {
+            return self.recheck(authority, path, now);
+        }
         if !matches!(
             path,
             "/v1/credentials" | "/v1/grants/remove" | "/v1/grants/devices"
@@ -334,7 +398,10 @@ impl Relay {
         // Browsers refresh this lease independently of their five-minute
         // login. A vanished NAT path must not hold a bounded relay port for
         // the remainder of that login while its replacement needs a port.
-        config.max_allocation_lifetime = 30;
+        // A standalone relay keeps the ordinary lifetime.
+        if policy.keeper() {
+            config.max_allocation_lifetime = 30;
+        }
         let mut server = policy.bind(config)?;
         let waker = server.waker();
         let mut random = [0; 16];
@@ -399,6 +466,7 @@ impl Relay {
                 }
                 if let Ok(mut authority) = state.lock() {
                     authority.config.ready = false;
+                    authority.config.readiness = "Spry stopped. Restart the service.";
                 }
             })
             .inspect_err(|_| {
@@ -432,6 +500,225 @@ mod tests {
     fn key(seed: u8) -> String {
         Identity::derive(&[seed; 32]).unwrap().public_key()
     }
+    fn standalone() -> (ServiceState, String, String) {
+        let mut config = Config::new(
+            "https://relay.example",
+            "https://calls.example/j/",
+            &key(1),
+            b"synthetic-test-secret-not-for-deployment",
+            None,
+        )
+        .unwrap();
+        config.ready = true;
+        let state = ServiceState::standalone(Authority::new(config));
+        let app = key(2);
+        let id = pair(&state, &app);
+        (state, id, app)
+    }
+
+    fn pair(state: &ServiceState, app: &str) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let invite = state
+            .api(&key(1), "/v1/pairings", &json!({}), crate::now())
+            .unwrap();
+        let link = invite["url"]
+            .as_str()
+            .unwrap()
+            .split_once("#spry=")
+            .unwrap()
+            .1;
+        let code: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(link).unwrap()).unwrap();
+        state
+            .api(
+                app,
+                "/v1/pairings/claim",
+                &json!({"code":code["code"]}),
+                crate::now(),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn offer(state: &ServiceState, id: &str, app: &str, n: u8) -> String {
+        state
+            .api(
+                app,
+                "/v1/grants",
+                &json!({"pairing":id,"scope":format!("{n:02x}").repeat(32)}),
+                crate::now(),
+            )
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn login(state: &ServiceState, token: &str, device: &str) -> String {
+        state
+            .api(
+                device,
+                "/v1/credentials",
+                &json!({"grant":token}),
+                crate::now(),
+            )
+            .unwrap()["username"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn standalone_live_access_has_no_grant_desk() {
+        let (state, id, app) = standalone();
+        assert!(!state.keeper() && state.live_revocation());
+        for path in ["/v1/node/lease", "/v1/node/status"] {
+            assert!(
+                state
+                    .api(&app, path, &json!({"v":1,"pairing":id}), crate::now())
+                    .is_err()
+            );
+        }
+        let (mut state, ..) = fixture();
+        assert!(state.keeper() && !state.live_revocation());
+        state.node_policy = Some(Arc::new(Policy::new(None)));
+        assert!(!state.keeper() && !state.live_revocation());
+    }
+
+    #[test]
+    fn standalone_owner_and_app_can_revoke_only_the_selected_grant_or_pairing() {
+        for owner in [false, true] {
+            let (state, id, app) = standalone();
+            let other = key(4);
+            let second_id = pair(&state, &other);
+            let a = offer(&state, &id, &app, 1);
+            let b = offer(&state, &id, &app, 2);
+            let c = offer(&state, &second_id, &other, 1);
+            let device = key(3);
+            let first = login(&state, &a, &device);
+            let repeated = login(&state, &a, &device);
+            assert_ne!(first, repeated);
+            let same_pair = login(&state, &b, &device);
+            let separate = login(&state, &c, &device);
+            let allow = state.node_policy.as_ref().unwrap().authorizer();
+            assert!(allow(&first) && allow(&repeated) && allow(&same_pair) && allow(&separate));
+            assert!(!allow("unissued"));
+            assert_eq!(
+                state
+                    .api(
+                        &other,
+                        "/v1/grants/remove",
+                        &json!({"pairing":second_id,"grant":a}),
+                        crate::now()
+                    )
+                    .unwrap_err()
+                    .0,
+                403
+            );
+            assert!(allow(&first));
+            if owner {
+                state
+                    .api(
+                        &key(1),
+                        "/v1/owner/grants/remove",
+                        &json!({"id":spry_access::hash(&a)}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            } else {
+                state
+                    .api(
+                        &app,
+                        "/v1/grants/remove",
+                        &json!({"pairing":id,"grant":a}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            }
+            assert!(!allow(&first) && !allow(&repeated));
+            assert!(allow(&same_pair) && allow(&separate));
+            assert_eq!(
+                state
+                    .api(
+                        &device,
+                        "/v1/credentials",
+                        &json!({"grant":a}),
+                        crate::now()
+                    )
+                    .unwrap_err()
+                    .0,
+                403
+            );
+            let replaced = offer(&state, &id, &app, 1);
+            assert_ne!(replaced, a);
+            assert!(allow(&login(&state, &replaced, &device)));
+            assert!(!allow(&first));
+            if owner {
+                state
+                    .api(
+                        &key(1),
+                        "/v1/pairings/remove",
+                        &json!({"id":id}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            } else {
+                state
+                    .api(
+                        &app,
+                        "/v1/pairings/remove-self",
+                        &json!({"id":id}),
+                        crate::now(),
+                    )
+                    .unwrap();
+            }
+            assert!(!allow(&same_pair) && allow(&separate));
+            assert!(!standalone().0.node_policy.as_ref().unwrap().authorizer()(
+                &separate
+            ));
+        }
+    }
+
+    #[test]
+    fn standalone_cuts_off_removed_devices_and_caps_a_vouched_login() {
+        let (state, id, app) = standalone();
+        let a = offer(&state, &id, &app, 1);
+        let device = key(3);
+        let guest = key(4);
+        let allow = state.node_policy.as_ref().unwrap().authorizer();
+        let cached = login(&state, &a, &guest);
+        let now = crate::now();
+        state.api(&app,"/v1/grants/devices",&json!({"v":1,"pairing":id,"grant":a,"revision":1,"add":[device],"remove":[],"seal":true}),now).unwrap();
+        assert!(!allow(&cached));
+        let original = login(&state, &a, &device);
+        state
+            .api(
+                &device,
+                "/v1/grants/vouch",
+                &json!({"v":1,"grant":a,"add":[guest]}),
+                now,
+            )
+            .unwrap();
+        let temporary = login(&state, &a, &guest);
+        assert!(allow(&temporary) && !allow(&cached));
+        state.api(&app,"/v1/grants/devices",&json!({"v":1,"pairing":id,"grant":a,"revision":2,"add":[],"remove":[device],"seal":true}),now).unwrap();
+        assert!(!allow(&original) && allow(&temporary));
+        let end = now + 86400;
+        let result = state
+            .api(&guest, "/v1/credentials", &json!({"grant":a}), end - 5)
+            .unwrap();
+        assert_eq!(result["expiresAt"], end);
+        assert!(!allow(&temporary));
+        assert_eq!(
+            state
+                .api(&guest, "/v1/credentials", &json!({"grant":a}), end)
+                .unwrap_err()
+                .0,
+            403
+        );
+    }
+
     fn fixture() -> (ServiceState, String, String) {
         let keeper = key(1);
         let mut config = Config::new(
@@ -477,23 +764,7 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn private_relay_advertises_short_refreshable_leases_without_shortening_the_login() {
-        use spry_turn::{auth, wire::*};
-        let (state, pairing, keeper) = fixture();
-        let device = key(2);
-        let token = grant(&state, &pairing, &keeper, 1, &device);
-        lease(&state, &pairing, &keeper);
-        let login = state
-            .api(
-                &device,
-                "/v1/credentials",
-                &json!({"grant":token}),
-                crate::now(),
-            )
-            .unwrap();
-        assert!((290..=300).contains(&(login["expiresAt"].as_u64().unwrap() - crate::now())));
-        let state = Arc::new(state);
+    fn start_relay(state: &Arc<ServiceState>) -> (Relay, std::net::SocketAddr) {
         let mut config =
             spry_turn::turn::Config::local(b"synthetic-test-secret-not-for-deployment".to_vec());
         let mut bound = None;
@@ -530,13 +801,183 @@ mod tests {
                 Err(error) => panic!("private relay: {error}"),
             }
         }
-        let _relay = bound.expect("private relay listeners");
+        (bound.expect("private relay listeners"), config.listen)
+    }
+
+    /// Allocate over UDP with an issued login, returning the granted lifetime.
+    fn allocate(login: &Value, listen: std::net::SocketAddr) -> (std::net::UdpSocket, Option<u32>) {
+        use spry_turn::{auth, wire::*};
         let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let exchange = |request: &[u8]| {
-            client.send_to(request, config.listen).unwrap();
+            client.send_to(request, listen).unwrap();
+            let mut bytes = vec![0; 2048];
+            let len = client.recv(&mut bytes).unwrap();
+            bytes.truncate(len);
+            bytes
+        };
+        let mut request = Builder::new(ALLOCATE, 0, [1; 12]);
+        request.attr(TRANSPORT, &[17, 0, 0, 0]);
+        let bytes = exchange(&request.finish(None));
+        let challenge = Message::parse(&bytes).unwrap();
+        let realm = challenge.attr(REALM).unwrap();
+        let username = login["username"].as_str().unwrap();
+        let key = auth::key(
+            username,
+            std::str::from_utf8(realm).unwrap(),
+            login["credential"].as_str().unwrap(),
+        );
+        let mut request = Builder::new(ALLOCATE, 0, [2; 12]);
+        request.attr(USERNAME, username.as_bytes());
+        request.attr(REALM, realm);
+        request.attr(NONCE, challenge.attr(NONCE).unwrap());
+        request.attr(TRANSPORT, &[17, 0, 0, 0]);
+        request.number(LIFETIME, 600);
+        let bytes = exchange(&request.finish(Some(&key)));
+        let answer = Message::parse(&bytes).unwrap();
+        assert_eq!((answer.method, answer.class), (ALLOCATE, 2));
+        let lifetime = answer.number(LIFETIME);
+        (client, lifetime)
+    }
+
+    /// Wait for the packet loop to report `count` allocations.
+    fn settles(policy: &Policy, count: u64, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while policy.allocations.load(Ordering::Relaxed) != count {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[test]
+    fn standalone_removal_and_expiry_end_live_allocations_on_a_running_relay() {
+        // Far less than the five minutes these allocations were granted. The
+        // loop rechecks live logins every 50 ms, so the wake-up itself is
+        // covered by `every_standalone_removal_wakes_the_packet_loop`.
+        let soon = Duration::from_secs(2);
+        let (state, id, app) = standalone();
+        let state = Arc::new(state);
+        let policy = state.node_policy.as_ref().unwrap().clone();
+        let (relay, listen) = start_relay(&state);
+        let device = key(3);
+        let mint = |token: &str, at| {
+            state
+                .api(&device, "/v1/credentials", &json!({"grant":token}), at)
+                .unwrap()
+        };
+        let now = crate::now();
+
+        let kept_pair = pair(&state, &key(4));
+        let kept = mint(&offer(&state, &kept_pair, &key(4), 1), now);
+        let (_kept, lifetime) = allocate(&kept, listen);
+        // The life of the login, not the keeper profile's 30 seconds.
+        assert!((290..=300).contains(&lifetime.unwrap()), "{lifetime:?}");
+        assert!(settles(&policy, 1, soon));
+
+        let owner_removes = offer(&state, &id, &app, 1);
+        let (_first, _) = allocate(&mint(&owner_removes, now), listen);
+        assert!(settles(&policy, 2, soon));
+        let body = json!({"id":spry_access::hash(&owner_removes)});
+        state
+            .api(&key(1), "/v1/owner/grants/remove", &body, now)
+            .unwrap();
+        assert!(settles(&policy, 1, soon), "owner removed the grant");
+
+        let (_second, _) = allocate(&mint(&offer(&state, &id, &app, 2), now), listen);
+        assert!(settles(&policy, 2, soon));
+        state
+            .api(&app, "/v1/pairings/remove-self", &json!({"id":id}), now)
+            .unwrap();
+        assert!(settles(&policy, 1, soon), "app removed the pairing");
+
+        // Issued early enough that it lapses while its allocation is live.
+        let ending = offer(&state, &kept_pair, &key(4), 2);
+        let login = mint(&ending, crate::now() - 297);
+        let (_third, _) = allocate(&login, listen);
+        assert!(settles(&policy, 2, soon));
+        assert!(
+            settles(&policy, 1, Duration::from_secs(5)),
+            "the login expired"
+        );
+        assert!(crate::now() >= login["expiresAt"].as_u64().unwrap());
+        assert!(policy.authorizer()(kept["username"].as_str().unwrap()));
+
+        drop(relay);
+        let authority = state.lock().unwrap();
+        assert!(!authority.config.ready);
+        assert_eq!(
+            authority.config.readiness,
+            "Spry stopped. Restart the service."
+        );
+    }
+
+    #[test]
+    fn every_standalone_removal_wakes_the_packet_loop() {
+        for path in [
+            "/v1/grants/devices",
+            "/v1/grants/remove",
+            "/v1/owner/grants/remove",
+            "/v1/pairings/remove",
+            "/v1/pairings/remove-self",
+        ] {
+            let (state, id, app) = standalone();
+            let policy = state.node_policy.as_ref().unwrap();
+            let now = crate::now();
+            let device = key(3);
+            let owner = key(1);
+            let token = offer(&state, &id, &app, 1);
+            let username = login(&state, &token, &device);
+            let allow = policy.authorizer();
+            assert!(allow(&username), "{path}");
+            policy.changed.store(false, Ordering::Release);
+            let (signer, body) = match path {
+                "/v1/grants/devices" => (
+                    &app,
+                    json!({"v":1,"pairing":id,"grant":token,"revision":1,"add":[key(5)],"remove":[],"seal":true}),
+                ),
+                "/v1/grants/remove" => (&app, json!({"pairing":id,"grant":token})),
+                "/v1/owner/grants/remove" => (&owner, json!({"id":spry_access::hash(&token)})),
+                "/v1/pairings/remove" => (&owner, json!({"id":id})),
+                _ => (&app, json!({"id":id})),
+            };
+            state.api(signer, path, &body, now).unwrap();
+            assert!(!allow(&username), "{path} left the login working");
+            assert!(
+                policy.changed.load(Ordering::Acquire),
+                "{path} did not wake the relay"
+            );
+        }
+    }
+
+    #[test]
+    fn private_relay_advertises_short_refreshable_leases_without_shortening_the_login() {
+        use spry_turn::{auth, wire::*};
+        let (state, pairing, keeper) = fixture();
+        let device = key(2);
+        let token = grant(&state, &pairing, &keeper, 1, &device);
+        lease(&state, &pairing, &keeper);
+        let login = state
+            .api(
+                &device,
+                "/v1/credentials",
+                &json!({"grant":token}),
+                crate::now(),
+            )
+            .unwrap();
+        assert!((290..=300).contains(&(login["expiresAt"].as_u64().unwrap() - crate::now())));
+        let state = Arc::new(state);
+        let (_relay, listen) = start_relay(&state);
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let exchange = |request: &[u8]| {
+            client.send_to(request, listen).unwrap();
             let mut bytes = vec![0; 2048];
             let len = client.recv(&mut bytes).unwrap();
             bytes.truncate(len);
