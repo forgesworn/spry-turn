@@ -174,7 +174,7 @@ impl ServiceState {
         let deadline = if path == "/v1/credentials" {
             self.node_policy
                 .as_ref()
-                .map(|policy| policy.deadline(&authority, key, body, now))
+                .map(|policy| policy.deadline(key, body, now))
                 .transpose()?
         } else {
             None

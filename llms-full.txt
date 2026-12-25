@@ -953,16 +953,28 @@ issuance and invalidates its already issued logins, including active
 allocations. Removing a pairing applies this to every grant under it. A
 fresh grant cannot reactivate an old login. A restart forgets all issued
 logins. Packets already in transit can still arrive. Revocation cannot
-erase received data or exclude a member from the application itself.
+erase received data or exclude a member from the application itself. An app
+that withdraws a grant also ends its own calls that use it. Removing one
+device ends its logins only when the grant
+[enforces its device list](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#room-grant-paths).
 
-To check it, start a call or a file transfer between two of your own devices
-through the relay, then remove the pairing. The transfer should stop and a new
-one should be refused. The `liveRevocation` field in `GET /v1/status` reports
-only that the option is on.
+Only logins issued by this service work while the option is on. The relay
+refuses one made with `spry-turn credential`. The service holds at most
+16,384 unexpired logins across all pairings and refuses new ones with 429
+beyond that. Removing the grant responsible frees its share.
+
+To check it, start a call or a file transfer between two of your own devices,
+with both set to connect only through the relay. A direct connection is not
+affected. Then remove the pairing. The transfer should stop and the relay
+should refuse a new one. The `liveRevocation` field in `GET /v1/status`
+reports only that the option is on.
 
 With the option on, `spry-node` exits if its relay cannot start, for example
 because the port is in use or `SPRY_RELAY_IP` is not a public address and
-`SPRY_PUBLIC_IP` is unset.
+`SPRY_PUBLIC_IP` is unset. The relay and the pairing service share one process,
+so a crash stops both, and they share its file descriptor limit. Allow for the
+[relay's descriptors](https://github.com/forgesworn/spry-turn/blob/main/docs/operations.md) when raising the allocation or connection
+limits.
 
 With the option off or unset, standard standalone deployments keep their
 separate relay process. They refuse new credentials for a removed grant
@@ -1297,8 +1309,8 @@ any `v` other than 1 (400 "Invalid request."). Keys are distinct lowercase
   entry with 403 "Call access has expired.", the same refusal as an expired
   grant, before counting it against the 32 concurrent device slots. A
   confirmed entry's lease renews to 30 days on use once fewer than 29 days
-  remain. Keeper-controlled and supervised relays check issued usernames
-  against live grants. They limit login expiry to the device's authorisation,
+  remain. Keeper-controlled and supervised relays, and standalone relays with
+  live revocation, check issued usernames against live grants. They limit login expiry to the device's authorisation,
   including a non-renewing vouch. Removing a device or its grant invalidates
   its cached logins before the success reply.
 
@@ -4892,6 +4904,10 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
   mode, `SPRY_PAIRING_KEY` and the private mesh. The public status gains
   `liveRevocation`. See
   [standalone](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md#stop-forwarding-when-access-is-removed).
+- Keep the pairing service running when it cannot accept a connection, for
+  example because file descriptors have run out. It used to exit.
+- Say why a built-in relay could not start or has stopped, instead of only
+  asking the operator to check the configuration.
 - Stop the relay test suite failing on busy hosts. A test that started a child
   process briefly shared its open sockets with it, so a port another test had
   just closed was still in use. Such tests no longer overlap, there or in the
@@ -5889,8 +5905,9 @@ node, Android libraries and a standalone container image. The release and
 image workflows publish builds without deploying a running relay.
 
 The [node](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md) stores pairings and room grants for access to
-the operator's relay. In [supervised mode](https://github.com/forgesworn/spry-turn/blob/main/docs/supervised-mode.md) and the
-keeper profile, it also holds a bounded in-memory mapping from issued logins
+the operator's relay. In [supervised mode](https://github.com/forgesworn/spry-turn/blob/main/docs/supervised-mode.md), the
+keeper profile and a standalone relay with
+[live revocation](https://github.com/forgesworn/spry-turn/blob/main/docs/standalone.md#stop-forwarding-when-access-is-removed), it also holds a bounded in-memory mapping from issued logins
 to grants and device keys for expiry and revocation. The packet loop checks
 a username. The host application still controls admission to its conversations.
 The optional extra [status counters](https://github.com/forgesworn/spry-turn/blob/main/docs/api.md#private-node-observation)

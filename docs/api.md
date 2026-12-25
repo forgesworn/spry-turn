@@ -234,8 +234,8 @@ any `v` other than 1 (400 "Invalid request."). Keys are distinct lowercase
   entry with 403 "Call access has expired.", the same refusal as an expired
   grant, before counting it against the 32 concurrent device slots. A
   confirmed entry's lease renews to 30 days on use once fewer than 29 days
-  remain. Keeper-controlled and supervised relays check issued usernames
-  against live grants. They limit login expiry to the device's authorisation,
+  remain. Keeper-controlled and supervised relays, and standalone relays with
+  live revocation, check issued usernames against live grants. They limit login expiry to the device's authorisation,
   including a non-renewing vouch. Removing a device or its grant invalidates
   its cached logins before the success reply.
 

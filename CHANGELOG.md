@@ -8,6 +8,10 @@
   mode, `SPRY_PAIRING_KEY` and the private mesh. The public status gains
   `liveRevocation`. See
   [standalone](docs/standalone.md#stop-forwarding-when-access-is-removed).
+- Keep the pairing service running when it cannot accept a connection, for
+  example because file descriptors have run out. It used to exit.
+- Say why a built-in relay could not start or has stopped, instead of only
+  asking the operator to check the configuration.
 - Stop the relay test suite failing on busy hosts. A test that started a child
   process briefly shared its open sockets with it, so a port another test had
   just closed was still in use. Such tests no longer overlap, there or in the

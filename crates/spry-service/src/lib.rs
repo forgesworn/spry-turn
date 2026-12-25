@@ -738,7 +738,10 @@ pub async fn run_with_assets(
                 local_test,
                 public,
             )?;
-            let relay = node_profile::Relay::start(config, state.clone(), policy.clone())?;
+            let relay = node_profile::Relay::start(config, state.clone(), policy.clone())
+                .inspect_err(|error| {
+                    eprintln!("Spry could not start its TURN relay: {error}.");
+                })?;
             Some(relay)
         } else {
             None
@@ -813,7 +816,12 @@ pub async fn run_with_assets(
                 } else if relay.as_mut().is_some_and(|child| child.try_wait().ok().flatten().is_some()) {relay=None;if let Ok(mut authority)=state.lock(){authority.config.ready=false;authority.config.readiness="Spry stopped. Restart the service.";}}
             },
             accepted = listener.accept() => {
-                let (stream, address) = accepted?;
+                // A failed accept, such as when descriptors run out, must not
+                // end the service and any relay it holds. Pause, then retry.
+                let Ok((stream, address)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue
+                };
                 // Beyond loopback, only the named proxies are served.
                 if !state.proxies.admits(address.ip()) { drop(stream); continue }
                 let Ok(permit) = permits.clone().try_acquire_owned() else { drop(stream); continue };

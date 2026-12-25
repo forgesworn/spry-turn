@@ -324,16 +324,28 @@ issuance and invalidates its already issued logins, including active
 allocations. Removing a pairing applies this to every grant under it. A
 fresh grant cannot reactivate an old login. A restart forgets all issued
 logins. Packets already in transit can still arrive. Revocation cannot
-erase received data or exclude a member from the application itself.
+erase received data or exclude a member from the application itself. An app
+that withdraws a grant also ends its own calls that use it. Removing one
+device ends its logins only when the grant
+[enforces its device list](api.md#room-grant-paths).
 
-To check it, start a call or a file transfer between two of your own devices
-through the relay, then remove the pairing. The transfer should stop and a new
-one should be refused. The `liveRevocation` field in `GET /v1/status` reports
-only that the option is on.
+Only logins issued by this service work while the option is on. The relay
+refuses one made with `spry-turn credential`. The service holds at most
+16,384 unexpired logins across all pairings and refuses new ones with 429
+beyond that. Removing the grant responsible frees its share.
+
+To check it, start a call or a file transfer between two of your own devices,
+with both set to connect only through the relay. A direct connection is not
+affected. Then remove the pairing. The transfer should stop and the relay
+should refuse a new one. The `liveRevocation` field in `GET /v1/status`
+reports only that the option is on.
 
 With the option on, `spry-node` exits if its relay cannot start, for example
 because the port is in use or `SPRY_RELAY_IP` is not a public address and
-`SPRY_PUBLIC_IP` is unset.
+`SPRY_PUBLIC_IP` is unset. The relay and the pairing service share one process,
+so a crash stops both, and they share its file descriptor limit. Allow for the
+[relay's descriptors](operations.md) when raising the allocation or connection
+limits.
 
 With the option off or unset, standard standalone deployments keep their
 separate relay process. They refuse new credentials for a removed grant
