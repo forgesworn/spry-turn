@@ -34,6 +34,14 @@ fn reserve_relay_port() -> (std::net::UdpSocket, u16) {
     panic!("no free loopback port below the ephemeral range");
 }
 
+/// Keeps other tests from starting a child process, which would briefly hold
+/// a port this test closes and binds again.
+fn no_child_starting() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::STARTING_CHILD
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn drive_until(server: &mut Server, ready: impl Fn(&Server) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while !ready(server) && Instant::now() < deadline {
@@ -1275,6 +1283,9 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
         "[req]\ndistinguished_name=dn\n[dn]\nCN=localhost\n",
     )
     .unwrap();
+    let starting = crate::STARTING_CHILD
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut generating = CertificateProcess(
         Command::new("openssl")
             .args([
@@ -1303,6 +1314,7 @@ fn tls_flush_retries_application_after_ciphertext_drain() {
             .spawn()
             .unwrap(),
     );
+    drop(starting);
     let generation_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = generating.0.try_wait().unwrap() {
@@ -1553,6 +1565,7 @@ fn two_allocations(
 
 #[test]
 fn new_allocations_reclaim_expired_capacity_before_the_periodic_sweep() {
+    let _ports = no_child_starting();
     for resource in ["node", "user", "port"] {
         let (reserved, port) = reserve_relay_port();
         let mut config = Config::local(vec![1; 32]);
@@ -1615,6 +1628,7 @@ fn new_allocations_reclaim_expired_capacity_before_the_periodic_sweep() {
 
 #[test]
 fn authenticated_capacity_refusals_have_distinct_aggregate_counters() {
+    let _ports = no_child_starting();
     for resource in ["node", "user", "port"] {
         let (reserved, port) = reserve_relay_port();
         let mut config = Config::local(vec![1; 32]);
@@ -1709,6 +1723,7 @@ fn invalid_allocation_lifetime_caps_are_refused_before_binding() {
 
 #[test]
 fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
+    let _ports = no_child_starting();
     for wildcard in [false, true] {
         let mut config = Config::local(vec![1; 32]);
         config.listen = if wildcard { "0.0.0.0:0" } else { "127.0.0.1:0" }
@@ -1822,6 +1837,7 @@ fn zero_lifetime_refresh_tears_down_before_ack_and_preserves_endpoint() {
 
 #[test]
 fn short_allocation_leases_refresh_and_free_an_orphaned_stream_port() {
+    let _ports = no_child_starting();
     let (reserved, port) = reserve_relay_port();
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
@@ -3374,6 +3390,8 @@ fn an_allocated_client_keeps_control_requests_when_the_shared_budget_is_spent() 
     assert_eq!(reply(&mut server, &client, 100), None);
 }
 
+/// Keep the table small: each connection is two descriptors here, and macOS
+/// gives a process 256 for all the tests running at once.
 fn source_cap_server(max_connections: usize) -> Server {
     let mut config = Config::local(vec![1; 32]);
     config.listen.set_port(0);
@@ -3426,13 +3444,13 @@ fn allocation_fixture(server: &Server) -> Allocation {
 
 #[test]
 fn one_source_is_limited_to_half_the_connection_table_without_allocations() {
-    let mut server = source_cap_server(64);
-    let mut clients = open_streams(&mut server, 32);
+    let mut server = source_cap_server(16);
+    let mut clients = open_streams(&mut server, 8);
     let refused = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
     drive_until(&mut server, |server| {
         server.relay_metrics().refused_streams == 1
     });
-    assert_eq!(server.connections.len(), 32, "the 33rd was not admitted");
+    assert_eq!(server.connections.len(), 8, "the ninth was not admitted");
     let mut refused = refused;
     refused
         .set_read_timeout(Some(Duration::from_millis(500)))
@@ -3440,22 +3458,22 @@ fn one_source_is_limited_to_half_the_connection_table_without_allocations() {
     assert_eq!(refused.read(&mut [0u8; 1]).unwrap(), 0);
     // Closing one connection releases its share.
     drop(clients.pop());
-    drive_until(&mut server, |server| server.connections.len() == 31);
+    drive_until(&mut server, |server| server.connections.len() == 7);
     clients.push(std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap());
     accept_stream(&mut server);
-    assert_eq!(server.connections.len(), 32);
+    assert_eq!(server.connections.len(), 8);
     assert_eq!(server.relay_metrics().refused_streams, 1);
 }
 
 #[test]
 fn a_second_source_connects_while_the_first_is_at_its_cap() {
-    let mut server = source_cap_server(64);
-    let _first = open_streams(&mut server, 32);
+    let mut server = source_cap_server(16);
+    let _first = open_streams(&mut server, 8);
     relabel_sources(&mut server, "192.0.2.10".parse().unwrap());
     assert!(server.source_at_unauthenticated_cap("192.0.2.10".parse().unwrap()));
     assert!(!server.source_at_unauthenticated_cap("192.0.2.11".parse().unwrap()));
     let second = open_streams(&mut server, 1);
-    assert_eq!(server.connections.len(), 33);
+    assert_eq!(server.connections.len(), 9);
     assert_eq!(server.relay_metrics().refused_streams, 0);
     drop(second);
 }
@@ -3481,8 +3499,8 @@ fn ipv6_sources_share_a_cap_by_prefix_and_mapped_addresses_count_as_ipv4() {
 
 #[test]
 fn a_connection_with_an_allocation_stops_counting_and_counts_again_without_one() {
-    let mut server = source_cap_server(64);
-    let _clients = open_streams(&mut server, 32);
+    let mut server = source_cap_server(16);
+    let _clients = open_streams(&mut server, 8);
     let source: IpAddr = "127.0.0.1".parse().unwrap();
     assert!(server.source_at_unauthenticated_cap(source));
     let token = *server.connections.keys().next().unwrap();
@@ -4408,6 +4426,7 @@ fn aligned_stream_channel_round_trip_keeps_zero_connection_buffer_growth() {
 
 #[test]
 fn own_allocation_hairpin_delivers_in_process_across_udp_and_tcp_with_policy_and_budgets() {
+    let _ports = no_child_starting();
     let (reserved, local_ports): (Vec<_>, Vec<_>) = (0..2).map(|_| reserve_relay_port()).unzip();
     drop(reserved);
     let public_ip: IpAddr = "203.0.113.7".parse().unwrap();
@@ -4689,6 +4708,7 @@ fn local_listen_rejects_non_loopback_collisions_and_peer_bridge() {
 
 #[test]
 fn local_client_listener_enforces_auth_policy_and_bridges_hairpin_traffic() {
+    let _ports = no_child_starting();
     let (reserved, local_ports): (Vec<_>, Vec<_>) = (0..3).map(|_| reserve_relay_port()).unzip();
     drop(reserved);
 
