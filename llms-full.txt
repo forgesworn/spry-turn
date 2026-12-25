@@ -4,7 +4,7 @@
 
 Needs: Rust 1.87+ to build, and a server you run. Internet or LAN reachability and firewall rules from the operator. No money, no account; Nostr advertisement only in the opt-in public mode.
 
-Version 0.5.8. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
+Version 0.5.9. Source and GitHub prereleases are public, under MIT, copyright 2026 TheCryptoDonkey. There is no crates.io, docs.rs or npm publication, hosted relay, credential service or public documentation site.
 
 The existing Linux verify job is configured to upload a three-day CI artefact containing both TLS-enabled standalone executables, exact committed source, dependency licences, checksums and ELF/GLIBC provenance. This is separate from formal release downloads and operator deployment or network acceptance.
 
@@ -365,7 +365,7 @@ cd spry-turn
 ```
 
 Source is the portable installation path. Cargo and npm publication are
-disabled. The public v0.5.8 GitHub prerelease carries both executables
+disabled. The public v0.5.9 GitHub prerelease carries both executables
 (`spry-turn` and `spry-node`) for macOS arm64, Windows x64 (unsigned) and
 Linux x64 and arm64, the Android library, the exact source,
 `release-manifest.json` and `SHA256SUMS`; see
@@ -373,7 +373,7 @@ Linux x64 and arm64, the Android library, the exact source,
 it in an empty directory:
 
 ```sh
-gh release download v0.5.8 --repo forgesworn/spry-turn
+gh release download v0.5.9 --repo forgesworn/spry-turn
 shasum -a 256 -c SHA256SUMS
 ```
 
@@ -382,9 +382,10 @@ attestation; check one with
 `gh attestation verify <file> --repo forgesworn/spry-turn`. Releases up to
 v0.4.2 have checksums only.
 
-[Download v0.5.8](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.8).
+[Download v0.5.9](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.9).
 WASM is a source build.
-The older [v0.5.7](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.7),
+The older [v0.5.8](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.8),
+[v0.5.7](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.7),
 [v0.5.6](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.6),
 [v0.5.5](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.5),
 [v0.5.4](https://github.com/forgesworn/spry-turn/releases/tag/v0.5.4),
@@ -1075,7 +1076,7 @@ Canonical source: [docs/api.md](https://github.com/forgesworn/spry-turn/blob/mai
 
 # Rust and WASM API reference
 
-Version 0.5.8. Source is authoritative; there is no published crates.io,
+Version 0.5.9. Source is authoritative; there is no published crates.io,
 docs.rs or npm package. Authorised users can generate local Rust API pages
 with `cargo doc --locked --all-features --no-deps`.
 
@@ -4896,7 +4897,17 @@ Canonical source: [CHANGELOG.md](https://github.com/forgesworn/spry-turn/blob/ma
 
 # Changelog
 
-## Unreleased
+## 0.5.9 (25 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+Upgrading needs no configuration change. The changes are to `spry-node`; the
+`spry-turn` relay is the same as in 0.5.8. Turning on live revocation is a
+separate choice, and needs a restart that interrupts active calls.
 
 - Add `SPRY_LIVE_REVOCATION=true` for a standalone standard relay. Removing a
   grant or a pairing then ends its issued logins and active allocations at once

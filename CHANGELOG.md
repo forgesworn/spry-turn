@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.9 (25 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+Upgrading needs no configuration change. The changes are to `spry-node`; the
+`spry-turn` relay is the same as in 0.5.8. Turning on live revocation is a
+separate choice, and needs a restart that interrupts active calls.
 
 - Add `SPRY_LIVE_REVOCATION=true` for a standalone standard relay. Removing a
   grant or a pairing then ends its issued logins and active allocations at once
