@@ -34,7 +34,7 @@ crate-type = ["rlib", "cdylib"]
 mio = { version = "=1.2.4", features = ["net", "os-poll"], optional = true }
 base64 = { version = "=0.23.1", optional = true }
 crc32fast = { version = "=1.5.0", optional = true }
-getrandom = { version = "=0.3.4", optional = true }
+getrandom = { version = "=0.4.3", optional = true }
 hmac = { version = "=0.12.1", optional = true }
 md-5 = { version = "=0.10.6", optional = true }
 sha1 = { version = "=0.10.6", optional = true }

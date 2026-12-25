@@ -557,7 +557,7 @@ name = "spry-access"
 version = "0.1.0"
 dependencies = [
  "base64",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hmac",
  "secp256k1",
  "serde",
@@ -573,7 +573,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chacha20",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hkdf",
  "hmac",
  "secp256k1",
@@ -587,7 +587,7 @@ dependencies = [
 name = "spry-portmap"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "socket2",
 ]
 
@@ -597,7 +597,7 @@ version = "0.5.7"
 dependencies = [
  "base64",
  "crc32fast",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hmac",
  "md-5",
  "mio",
