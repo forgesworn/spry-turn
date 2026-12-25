@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.8 (25 December 2026)
+
+Public MIT prerelease through the existing native executable, Android library
+and container image channels. It deploys no hosted relay; bare-metal Linux,
+Windows/Linux desktop packaging, physical no-Play GrapheneOS (`G4`), interactive
+VPN disconnect/reconnect, sleep/wake, TLS-over-tunnel and home-router checks
+remain open.
+
+Before upgrading: a client can no longer reach a UDP service on one of the
+relay host's own public addresses through the relay, and building from source
+needs Rust 1.87.
 
 - Refuse a peer on one of the relay host's own public addresses. A host with
   several public addresses has some that are neither its relay address nor in
@@ -56,6 +66,8 @@
   the workspace and fuzz lockfiles together, and the minor updates in #114,
   among them `rustls` 0.23.49 and `tokio` 1.55.0. `THIRD_PARTY_LICENSES.txt` is
   regenerated for all of them.
+- Tests that reserve a port for a relay or service to bind keep it outside the
+  ephemeral range, where a parallel test could take it first.
 
 ## 0.5.7 (24 December 2026)
 
