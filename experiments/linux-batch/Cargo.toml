@@ -9,7 +9,7 @@ description = "Development-only Linux UDP receive batching measurement"
 publish = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "=0.31.3", default-features = false, features = ["net", "uio"] }
+nix = { version = "=0.32.0", default-features = false, features = ["net", "uio"] }
 
 [profile.release]
 lto = true
